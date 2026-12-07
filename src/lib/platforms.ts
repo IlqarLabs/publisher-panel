@@ -1,0 +1,198 @@
+// Platform adapters — Telegram, Bale, Rubika, Eitaa (via EitaaYar).
+// Ported behaviour from the Muse panel (pnl-ntshr-hmzmn), verified live 2026-12-06/07:
+//  - Telegram: official Bot API, api.telegram.org/bot<token>/
+//  - Bale: mirrors Telegram, tapi.bale.ai/bot<token>/ (same method names)
+//  - Rubika: POST-only API, botapi.rubika.ir/v3/{token}/{method}; sendFile
+//    takes the caption as `text`, NOT `caption` (verified fix 2026-12-06);
+//    channel is addressed by GUID (c0...), never by username; getUpdates
+//    is POST-only — a browser GET returns only the version string "1.0.67".
+//  - Eitaa: NO official Bot API. Route is EitaaYar (eitaayar.ir): main API
+//    token, its SENDER bot must be channel admin, channel id is numeric.
+//    EitaaYar is send-only (no edit/delete), has NO sendAudio method and
+//    NO title/performer parameter (Title is only shown inside the EitaaYar
+//    dashboard). Audio therefore goes via sendFile and Eitaa renders it
+//    from the uploaded file name + ID3 tags — see media.ts. EitaaYar is
+//    credit-based; a credit error must be surfaced, never silently swallowed.
+
+export type Platform = "telegram" | "bale" | "rubika" | "eitaa";
+export type MediaKind = "text" | "photo" | "audio" | "video" | "document";
+
+export interface SendInput {
+  text: string; // caption / message text (already footer-deduped, see buttons.ts)
+  kind: MediaKind;
+  file?: { bytes: Uint8Array; name: string; mime: string };
+  buttons?: { text: string; url: string }[]; // Telegram + Bale only (inline keyboards)
+  title?: string; // audio title (Telegram/Bale performer/title params)
+  performer?: string; // audio artist
+  duration?: number; // audio seconds
+  thumb?: Uint8Array; // audio cover (Telegram/Bale thumb)
+}
+
+export interface SendResult {
+  ok: boolean;
+  externalId?: string;
+  error?: string;
+  retryable?: boolean; // network/timeout/5xx — safe to retry; 4xx validation is not
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+async function fetchJson(url: string, init: RequestInit, timeoutMs: number): Promise<{ status: number; json: any }> {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: ctrl.signal });
+    let json: any = null;
+    try { json = await res.json(); } catch { /* non-JSON body */ }
+    return { status: res.status, json };
+  } finally { clearTimeout(t); }
+}
+
+/** Telegram-style send (Telegram + Bale share this shape). */
+async function telegramStyleSend(base: string, token: string, chatId: string, input: SendInput): Promise<SendResult> {
+  const cap = input.text.length > 1024 && input.kind !== "text";
+  // Captions >1024 chars: file first, long text as a separate message (mirrors Telegram).
+  const caption = cap ? input.text.slice(0, 1024) : input.text;
+  const followUp = cap ? input.text.slice(1024) : null;
+
+  const form = new FormData();
+  form.append("chat_id", chatId);
+  if (input.buttons?.length) {
+    form.append("reply_markup", JSON.stringify({ inline_keyboard: input.buttons.map((b) => [{ text: b.text, url: b.url }]) }));
+  }
+  let method = "sendMessage";
+  if (input.kind === "text") {
+    form.append("text", input.text);
+  } else {
+    method = { photo: "sendPhoto", audio: "sendAudio", video: "sendVideo", document: "sendDocument" }[input.kind];
+    if (!input.file) return { ok: false, error: "فایل ضمیمه نشده است", retryable: false };
+    form.append({ photo: "photo", audio: "audio", video: "video", document: "document" }[input.kind],
+      new Blob([input.file.bytes], { type: input.file.mime }), input.file.name);
+    form.append("caption", caption);
+    if (input.kind === "audio") {
+      if (input.title) form.append("title", input.title);
+      if (input.performer) form.append("performer", input.performer);
+      if (input.duration) form.append("duration", String(input.duration));
+      if (input.thumb) form.append("thumb", new Blob([input.thumb], { type: "image/jpeg" }), "cover.jpg");
+    }
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const { status, json } = await fetchJson(`${base}/bot${token}/${method}`, { method: "POST", body: form }, 30_000);
+      if (json?.ok) {
+        const id = String(json.result?.message_id ?? "");
+        if (followUp) {
+          await fetchJson(`${base}/bot${token}/sendMessage`, {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ chat_id: chatId, text: followUp }),
+          }, 20_000);
+        }
+        return { ok: true, externalId: id };
+      }
+      const retryable = status >= 500 || status === 429;
+      if (!retryable) return { ok: false, error: json?.description ?? `خطای ${status}`, retryable: false };
+      await sleep(1000 * (attempt + 1));
+    } catch (e) {
+      if (attempt === 2) return { ok: false, error: "ارتباط با سرور پیام‌رسان برقرار نشد یا مهلتش تمام شد؛ دوباره تلاش کنید.", retryable: true };
+      await sleep(1000 * (attempt + 1));
+    }
+  }
+  return { ok: false, error: "ارسال ناموفق بود", retryable: true };
+}
+
+/** Rubika send. sendFile caption field is `text` (NOT `caption`). */
+async function rubikaSend(token: string, chatId: string, input: SendInput): Promise<SendResult> {
+  const base = `https://botapi.rubika.ir/v3/${token}`;
+  if (input.kind === "text") {
+    const { json } = await fetchJson(`${base}/sendMessage`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, text: input.text }),
+    }, 20_000);
+    return json?.data ? { ok: true, externalId: String(json.data.message_id ?? "") } : { ok: false, error: "روبیکا خطا داد", retryable: false };
+  }
+  if (!input.file) return { ok: false, error: "فایل ضمیمه نشده است", retryable: false };
+  // 1) request upload address, 2) upload bytes, 3) sendFile — fresh URL per attempt, max 3.
+  const methodByKind = { photo: "sendImage", audio: "sendMusic", video: "sendVideo", document: "sendFile" } as const;
+  const fileField = { photo: "image", audio: "music", video: "video", document: "file" } as const;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const up = await fetchJson(`${base}/requestSendFile`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ file_name: input.file.name, mime: input.file.mime, size: input.file.bytes.length }),
+      }, 30_000);
+      const uploadUrl = up.json?.data?.upload_url ?? up.json?.data?.url;
+      const fileId = up.json?.data?.file_id ?? up.json?.data?.id;
+      if (!uploadUrl || !fileId) return { ok: false, error: "روبیکا آدرس آپلود نداد", retryable: true };
+      const upRes = await fetch(uploadUrl, { method: "PUT", body: input.file.bytes, headers: { "content-type": input.file.mime } });
+      if (!upRes.ok) continue;
+      const send = await fetchJson(`${base}/${methodByKind[input.kind]}`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, [fileField[input.kind]]: fileId, text: input.text.slice(0, 1024) }),
+      }, 30_000);
+      if (send.json?.data) return { ok: true, externalId: String(send.json.data.message_id ?? "") };
+      const msg = JSON.stringify(send.json ?? {});
+      if (msg.includes("INVALID_INPUT")) return { ok: false, error: "روبیکا ورودی را نپذیرفت (INVALID_INPUT)", retryable: false };
+    } catch { /* retry with a fresh upload URL */ }
+    await sleep(1000 * (attempt + 1));
+  }
+  return { ok: false, error: "روبیکا در دسترس نبود؛ دوباره تلاش کنید.", retryable: true };
+}
+
+/** Eitaa via EitaaYar — send-only. No sendAudio, no title/performer params. */
+export async function eitaaSend(apiUrl: string, token: string, channelId: string, input: SendInput): Promise<SendResult> {
+  const endpoint = apiUrl.replace(/\/$/, "");
+  const body: Record<string, unknown> = { token, chat_id: channelId, text: input.text };
+  if (input.kind !== "text" && input.file) {
+    // sendFile only; file name + ID3 tags are the only artist/title signals Eitaa sees.
+    body.file_name = input.file.name;
+    body.file = input.file.bytes; // multipart handled by caller via FormData in index.ts
+  }
+  // Text: 3 attempts x 20s; file: 2 attempts (size-based timeout). Transient/5xx only.
+  const attempts = input.kind === "text" ? 3 : 2;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      const form = new FormData();
+      form.append("token", token);
+      form.append("chat_id", channelId);
+      form.append("text", input.text);
+      if (input.file) form.append("file", new Blob([input.file.bytes], { type: input.file.mime }), input.file.name);
+      const { status, json } = await fetchJson(`${endpoint}/sendFile`, { method: "POST", body: form },
+        input.kind === "text" ? 20_000 : 60_000);
+      if (json?.ok || json?.status === "ok") return { ok: true };
+      if (status >= 500) { await sleep(1000 * (attempt + 1)); continue; }
+      return { ok: false, error: json?.message ?? "ایتایار خطا داد — اعتبار یا توکن را بررسی کنید", retryable: false };
+    } catch {
+      if (attempt === attempts - 1) return { ok: false, error: "ارتباط با سرور ایتایار برقرار نشد یا مهلتش تمام شد؛ دوباره تلاش کنید.", retryable: true };
+      await sleep(1000 * (attempt + 1));
+    }
+  }
+  return { ok: false, error: "ارسال به ایتا ناموفق بود", retryable: true };
+}
+
+export async function sendToPlatform(platform: Platform, creds: { token: string; chatId: string; eitaaApiUrl?: string }, input: SendInput): Promise<SendResult> {
+  switch (platform) {
+    case "telegram": return telegramStyleSend("https://api.telegram.org", creds.token, creds.chatId, input);
+    case "bale": return telegramStyleSend("https://tapi.bale.ai", creds.token, creds.chatId, input);
+    case "rubika": return rubikaSend(creds.token, creds.chatId, input);
+    case "eitaa": return eitaaSend(creds.eitaaApiUrl ?? "https://eitaayar.ir/api", creds.token, creds.chatId, input);
+  }
+}
+
+/** Connection test: Telegram/Bale getMe, Rubika getMe (POST), EitaaYar getMe. */
+export async function testConnection(platform: Platform, token: string, eitaaApiUrl?: string): Promise<{ ok: boolean; name?: string; error?: string }> {
+  try {
+    if (platform === "rubika") {
+      const { json } = await fetchJson(`https://botapi.rubika.ir/v3/${token}/getMe`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }, 20_000);
+      return json?.data ? { ok: true, name: json.data.username } : { ok: false, error: "توکن روبیکا معتبر نیست" };
+    }
+    if (platform === "eitaa") {
+      const { json } = await fetchJson(`${(eitaaApiUrl ?? "https://eitaayar.ir/api").replace(/\/$/, "")}/getMe`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token }) }, 20_000);
+      return json?.ok ? { ok: true } : { ok: false, error: "توکن ایتایار معتبر نیست" };
+    }
+    const base = platform === "telegram" ? "https://api.telegram.org" : "https://tapi.bale.ai";
+    const { json } = await fetchJson(`${base}/bot${token}/getMe`, { method: "GET" }, 20_000);
+    return json?.ok ? { ok: true, name: json.result?.username } : { ok: false, error: "توکن معتبر نیست" };
+  } catch {
+    return { ok: false, error: "ارتباط برقرار نشد؛ دوباره تلاش کنید." };
+  }
+}

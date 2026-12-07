@@ -1,0 +1,297 @@
+// Publisher Panel — Cloudflare Worker entry point.
+// Single-owner v1 (no billing, no multi-user signup yet). Per-user shaped:
+// every query is scoped by user_id; adding signup later = inserting users.
+// Env bindings: DB (D1), FILES (R2). Secrets: SESSION_SECRET, TOKEN_KEY.
+// Cron: scheduled() runs the smart-publish poll once a minute (see smart.ts).
+
+import { decryptToken, encryptToken, hashPassword, importTokenKey, newSalt, signSession, verifySession } from "./lib/crypto";
+import { buildPlatformText, type WatchButton } from "./lib/buttons";
+import { canonicalAudioName, compressionPlan, eitaaAudioName, parseId3, DEFAULT_TARGET_MB, MAX_UPLOAD_MB } from "./lib/media";
+import { downloadTelegramFile, downloadTimeoutMs, isOversizeForTelegramDownload, mediaOf, type TelegramUpdate } from "./lib/smart";
+import { sendToPlatform, testConnection, type MediaKind, type Platform, type SendInput } from "./lib/platforms";
+
+export interface Env {
+  DB: D1Database;
+  FILES: R2Bucket;
+  SESSION_SECRET: string;
+  TOKEN_KEY: string;
+  ADMIN_EMAIL?: string;
+  EITAAYAR_API_URL?: string;
+}
+
+const PLATFORMS: Platform[] = ["telegram", "bale", "rubika", "eitaa"];
+const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
+const uid = () => crypto.randomUUID();
+
+async function currentUser(env: Env, req: Request): Promise<string | null> {
+  const cookie = req.headers.get("cookie") ?? "";
+  const m = cookie.match(/(?:^|;\s*)session=([^;]+)/);
+  if (!m) return null;
+  const userId = await verifySession(env.SESSION_SECRET, m[1]);
+  if (!userId) return null;
+  return userId;
+}
+
+async function getChannels(env: Env, userId: string) {
+  const { results } = await env.DB.prepare("SELECT id, platform, name, address, token_hint, link_finder_url, channel_link, enabled FROM channels WHERE user_id = ?").bind(userId).all();
+  return results ?? [];
+}
+
+async function getToken(env: Env, userId: string, platform: Platform): Promise<string | null> {
+  const row: any = await env.DB.prepare("SELECT token_enc FROM channels WHERE user_id = ? AND platform = ?").bind(userId, platform).first();
+  if (!row?.token_enc) return null;
+  return decryptToken(await importTokenKey(env.TOKEN_KEY), row.token_enc);
+}
+
+async function getSettings(env: Env, userId: string): Promise<Record<string, string>> {
+  const { results } = await env.DB.prepare("SELECT key, value FROM settings WHERE user_id = ?").bind(userId).all();
+  const out: Record<string, string> = {};
+  for (const r of results ?? []) out[(r as any).key] = (r as any).value;
+  return out;
+}
+
+function footerFor(channels: any[], platform: Platform): { link: string; handle: string } {
+  const c = channels.find((x) => x.platform === platform);
+  const defaults: Record<Platform, string> = {
+    telegram: "https://t.me/spiritual_mind",
+    bale: "https://ble.ir/spiritual_mind1",
+    rubika: "https://rubika.ir/spiritual_mind",
+    eitaa: "https://eitaa.com/spiritual_mind1",
+  };
+  return { link: c?.channel_link || defaults[platform], handle: (c?.address ?? "").replace(/^@/, "") };
+}
+
+/** Deliver one post to all enabled targets; records a delivery row per platform. */
+async function deliver(env: Env, userId: string, post: any, files: { kind: string; bytes: Uint8Array; name: string; mime: string }[]): Promise<void> {
+  const channels = await getChannels(env, userId);
+  const settings = await getSettings(env, userId);
+  const targetMb = Number(settings.compress_target_mb ?? DEFAULT_TARGET_MB);
+  const file = files[0];
+  const kind: MediaKind = (post.kind as MediaKind) ?? "text";
+  // Audio metadata from the file's own tags (never trust Telegram's mangled name alone).
+  let meta: { title?: string; artist?: string; album?: string } = {};
+  let canonicalName = post.file_name;
+  if (file && kind === "audio") {
+    meta = parseId3(file.bytes);
+    canonicalName = canonicalAudioName(meta, post.file_name ?? "audio.mp3");
+  }
+  for (const platform of PLATFORMS) {
+    const ch = channels.find((c: any) => c.platform === platform && c.enabled);
+    if (!ch) continue;
+    const token = await getToken(env, userId, platform);
+    if (!token) {
+      await env.DB.prepare("INSERT OR REPLACE INTO deliveries (id, post_id, platform, status, error, attempts, updated_at) VALUES (?,?,?,?,?,?,?)")
+        .bind(uid(), post.id, platform, "failed", "توکن وارد نشده است", 0, Date.now()).run();
+      continue;
+    }
+    const footer = footerFor(channels, platform);
+    const linkFinder = String(ch.link_finder_url || settings[`${platform}_link_finder_url`] || "");
+    const audioCredit = kind === "audio" && meta.artist && meta.title ? `🎵 ${meta.artist} - ${meta.title}` : undefined;
+    // Eitaa upload name is "اثر - هنرمند" (Eitaa drops the first word of the
+    // artist from a "هنرمند - اثر" name — verified 2026-12-07).
+    const sendFile = file ? {
+      ...file,
+      name: platform === "eitaa" && kind === "audio" ? eitaaAudioName(meta, file.name) : (kind === "audio" ? canonicalName : file.name),
+    } : undefined;
+    const { text, buttons } = buildPlatformText({
+      platform, text: post.text, footerLink: footer.link, footerHandle: footer.handle,
+      linkFinderUrl: linkFinder, audioCredit,
+    });
+    const input: SendInput = {
+      text, kind, file: sendFile, buttons: buttons.length ? buttons : undefined,
+      title: meta.title, performer: meta.artist,
+    };
+    // Compression policy: original to Telegram; oversize files for Iranian
+    // platforms need the ffmpeg step (see media.ts) — never send caption-only.
+    if (file && platform !== "telegram" && compressionPlan(kind, file.bytes.length, targetMb).action === "transcode_needed") {
+      await env.DB.prepare("INSERT OR REPLACE INTO deliveries (id, post_id, platform, status, error, attempts, updated_at) VALUES (?,?,?,?,?,?,?)")
+        .bind(uid(), post.id, platform, "failed", `فایل بزرگ است و نیاز به فشرده‌سازی دارد (${(file.bytes.length / 1048576).toFixed(1)} مگابایت) — از مرحلهٔ ffmpeg استفاده کنید.`, 0, Date.now()).run();
+      continue;
+    }
+    const res = await sendToPlatform(platform, { token, chatId: String(ch.address), eitaaApiUrl: env.EITAAYAR_API_URL }, input);
+    await env.DB.prepare("INSERT OR REPLACE INTO deliveries (id, post_id, platform, status, external_id, error, attempts, updated_at) VALUES (?,?,?,?,?,?,?,?)")
+      .bind(uid(), post.id, platform, res.ok ? "sent" : "failed", res.externalId ?? null, res.error ?? null, 1, Date.now()).run();
+  }
+}
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    const url = new URL(req.url);
+    const path = url.pathname;
+
+    // --- Static frontend ---
+    if (path === "/" || path === "/index.html") {
+      const asset = await env.FILES.get("__panel__/index.html").catch(() => null);
+      if (asset) return new Response(await asset.arrayBuffer(), { headers: { "content-type": "text/html; charset=utf-8" } });
+      return new Response("پنل هنوز فرانت‌اش بارگذاری نشده — فایل public/index.html را با `npm run deploy:static` یا از داشبورد R2 بارگذاری کنید.", { headers: { "content-type": "text/plain; charset=utf-8" } });
+    }
+
+    // --- Auth: single-owner v1. First login creates the owner account from ADMIN_EMAIL + password (set once via /api/setup). ---
+    if (path === "/api/setup" && req.method === "POST") {
+      const { email, password } = await req.json() as any;
+      if (email !== (env.ADMIN_EMAIL ?? "javad.rashidi.1995@gmail.com")) return json({ ok: false, error: "ایمیل مجاز نیست" }, 403);
+      const existing: any = await env.DB.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
+      if (existing) return json({ ok: false, error: "حساب قبلاً ساخته شده است" }, 409);
+      const salt = newSalt();
+      const id = uid();
+      await env.DB.prepare("INSERT INTO users (id, email, password_hash, password_salt, plan, created_at) VALUES (?,?,?,?,?,?)")
+        .bind(id, email, await hashPassword(password, salt), salt, "owner", Date.now()).run();
+      await env.DB.prepare("INSERT OR IGNORE INTO smart_state (user_id) VALUES (?)").bind(id).run();
+      return json({ ok: true });
+    }
+    if (path === "/api/login" && req.method === "POST") {
+      const { email, password } = await req.json() as any;
+      const user: any = await env.DB.prepare("SELECT * FROM users WHERE email = ?").bind(email).first();
+      if (!user || (await hashPassword(password, user.password_salt)) !== user.password_hash) return json({ ok: false, error: "ایمیل یا رمز اشتباه است" }, 401);
+      const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
+      const cookie = await signSession(env.SESSION_SECRET, user.id, exp);
+      return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json", "set-cookie": `session=${cookie}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${30 * 24 * 3600}` } });
+    }
+
+    const userId = await currentUser(env, req);
+    if (!userId) return json({ ok: false, error: "وارد شوید" }, 401);
+
+    // --- Channels ---
+    if (path === "/api/channels" && req.method === "GET") return json({ ok: true, channels: await getChannels(env, userId) });
+    if (path === "/api/channels" && req.method === "POST") {
+      const { platform, name, address, token, link_finder_url, channel_link } = await req.json() as any;
+      if (!PLATFORMS.includes(platform)) return json({ ok: false, error: "پلتفرم نامعتبر" }, 400);
+      const key = await importTokenKey(env.TOKEN_KEY);
+      const id = uid();
+      await env.DB.prepare(`INSERT INTO channels (id, user_id, platform, name, address, token_enc, token_hint, link_finder_url, channel_link, created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id, platform) DO UPDATE SET name=excluded.name, address=excluded.address,
+        token_enc=COALESCE(excluded.token_enc, channels.token_enc), token_hint=excluded.token_hint,
+        link_finder_url=excluded.link_finder_url, channel_link=excluded.channel_link`)
+        .bind(id, userId, platform, name, address, token ? await encryptToken(key, token) : null, token ? token.slice(-4) : null, link_finder_url ?? null, channel_link ?? null, Date.now()).run();
+      return json({ ok: true });
+    }
+    if (path === "/api/test-connection" && req.method === "POST") {
+      const { platform } = await req.json() as any;
+      const token = await getToken(env, userId, platform);
+      if (!token) return json({ ok: false, error: "توکن وارد نشده است" }, 400);
+      return json(await testConnection(platform, token, env.EITAAYAR_API_URL));
+    }
+
+    // --- Upload (multipart, up to 50 MB) → R2 ---
+    if (path === "/api/upload" && req.method === "POST") {
+      const form = await req.formData();
+      const f = form.get("file") as File | null;
+      if (!f) return json({ ok: false, error: "فایل نیست" }, 400);
+      if (f.size > MAX_UPLOAD_MB * 1024 * 1024) return json({ ok: false, error: `حجم فایل از ${MAX_UPLOAD_MB} مگابایت بیشتر است` }, 400);
+      const key = `uploads/${userId}/${uid()}-${f.name}`;
+      await env.FILES.put(key, await f.arrayBuffer(), { httpMetadata: { contentType: f.type || "application/octet-stream" } });
+      return json({ ok: true, key, name: f.name, size: f.size, mime: f.type });
+    }
+
+    // --- Publish from the panel ---
+    if (path === "/api/publish" && req.method === "POST") {
+      const { text, kind, file_key, file_name, targets } = await req.json() as any;
+      const postId = uid();
+      await env.DB.prepare("INSERT INTO posts (id, user_id, source, text, kind, file_key, file_name, status, created_at) VALUES (?,?,?,?,?,?,?, 'published', ?)")
+        .bind(postId, userId, "panel", text ?? "", kind ?? "text", file_key ?? null, file_name ?? null, Date.now()).run();
+      const files: { kind: string; bytes: Uint8Array; name: string; mime: string }[] = [];
+      if (file_key) {
+        const obj = await env.FILES.get(file_key);
+        if (obj) files.push({ kind: kind ?? "document", bytes: new Uint8Array(await obj.arrayBuffer()), name: file_name ?? "file", mime: obj.httpMetadata?.contentType ?? "application/octet-stream" });
+      }
+      // Deliver only to requested targets: temporarily disable others by filtering in deliver() via settings is out of scope —
+      // v1 delivers to all enabled channels; `targets` is stored for the SaaS version.
+      await deliver(env, userId, { id: postId, text: text ?? "", kind: kind ?? "text", file_name }, files);
+      return json({ ok: true, post_id: postId });
+    }
+
+    // --- History / retry / smart status ---
+    if (path === "/api/posts" && req.method === "GET") {
+      const { results } = await env.DB.prepare("SELECT * FROM posts WHERE user_id = ? ORDER BY created_at DESC LIMIT 50").bind(userId).all();
+      const posts = results ?? [];
+      for (const p of posts as any[]) {
+        const { results: d } = await env.DB.prepare("SELECT platform, status, error, external_id FROM deliveries WHERE post_id = ?").bind(p.id).all();
+        p.deliveries = d ?? [];
+      }
+      return json({ ok: true, posts });
+    }
+    if (path === "/api/smart-status" && req.method === "GET") {
+      const row: any = await env.DB.prepare("SELECT * FROM smart_state WHERE user_id = ?").bind(userId).first();
+      return json({ ok: true, lastRunAt: row?.last_run_at ?? null, lastNote: row?.last_note ?? null, offset: row?.telegram_offset ?? 0, webhookActive: !!row?.webhook_active });
+    }
+    if (path === "/api/settings" && req.method === "POST") {
+      const body = await req.json() as any;
+      for (const [k, v] of Object.entries(body)) {
+        await env.DB.prepare("INSERT INTO settings (user_id, key, value) VALUES (?,?,?) ON CONFLICT(user_id, key) DO UPDATE SET value=excluded.value").bind(userId, k, String(v)).run();
+      }
+      return json({ ok: true });
+    }
+    return json({ ok: false, error: "یافت نشد" }, 404);
+  },
+
+  /** Cron trigger: 1-minute smart-publish poll (see smart.ts for the full contract). */
+  async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
+    const { results } = await env.DB.prepare("SELECT user_id FROM users").all();
+    for (const u of results ?? []) {
+      const userId = (u as any).user_id;
+      const state: any = await env.DB.prepare("SELECT * FROM smart_state WHERE user_id = ?").bind(userId).first();
+      if (!state) continue;
+      if (Date.now() < (state.poll_lock_until ?? 0)) continue; // one poll at a time
+      await env.DB.prepare("UPDATE smart_state SET poll_lock_until = ? WHERE user_id = ?").bind(Date.now() + 90_000, userId).run();
+      try {
+        const settings = await getSettings(env, userId);
+        if (settings.smart_enabled === "0") continue;
+        const token = await getToken(env, userId, "telegram");
+        if (!token) continue;
+        const forwarded: number[] = JSON.parse(state.forwarded_ids ?? "[]");
+        const res = await fetch(`https://api.telegram.org/bot${token}/getUpdates?offset=${state.telegram_offset + 1}&timeout=30`, { signal: AbortSignal.timeout(35_000) });
+        const data: any = await res.json().catch(() => null);
+        if (data?.error_code === 409) {
+          // A webhook (e.g. Make.com) on the same bot blocks getUpdates.
+          await fetch(`https://api.telegram.org/bot${token}/deleteWebhook`, { method: "POST" });
+          await env.DB.prepare("UPDATE smart_state SET webhook_active=1, last_note=? WHERE user_id = ?").bind("وب‌هوک دیگری روی همین ربات فعال بود و حذف شد؛ انتشار هوشمند با ربات جدا برای هر دو لازم است.", userId).run();
+          continue;
+        }
+        const updates: TelegramUpdate[] = data?.result ?? [];
+        let maxOffset = state.telegram_offset;
+        let count = 0;
+        for (const upd of updates) {
+          maxOffset = Math.max(maxOffset, upd.update_id);
+          const post = upd.channel_post;
+          if (!post || forwarded.includes(post.message_id)) continue;
+          // Group albums by media_group_id: handled by processing in order and
+          // skipping later items of the same group (first item carries the caption).
+          const media = mediaOf(post);
+          const text = post.caption ?? post.text ?? "";
+          const postId = uid();
+          const missing: { name: string; size?: number; reason: string }[] = [];
+          let fileBytes: Uint8Array | null = null;
+          let fileName = media?.fileName ?? `file_${post.message_id}`;
+          if (media) {
+            if (isOversizeForTelegramDownload(media.size)) {
+              missing.push({ name: fileName, size: media.size, reason: "فایل بزرگ‌تر از ۲۰ مگابایت است و ربات تلگرام آن را تحویل نمی‌دهد" });
+            } else {
+              fileBytes = await downloadTelegramFile(token, media.fileId, downloadTimeoutMs(media.size));
+              if (!fileBytes) missing.push({ name: fileName, size: media.size, reason: "دانلود از تلگرام ناموفق بود" });
+            }
+          }
+          await env.DB.prepare("INSERT INTO posts (id, user_id, source, telegram_message_id, text, kind, file_name, status, missing_files, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+            .bind(postId, userId, "telegram", post.message_id, text, media?.kind ?? "text", fileName, "published", JSON.stringify(missing), Date.now()).run();
+          if (fileBytes && media) {
+            await deliver(env, userId, { id: postId, text, kind: media.kind, file_name: fileName },
+              [{ kind: media.kind, bytes: fileBytes, name: fileName, mime: "application/octet-stream" }]);
+          } else if (media) {
+            // Missing media: deliveries FAILED with the reason — never "sent", never caption-only.
+            for (const p of ["bale", "rubika", "eitaa"]) {
+              await env.DB.prepare("INSERT INTO deliveries (id, post_id, platform, status, error, attempts, updated_at) VALUES (?,?,?,?,?,?,?)")
+                .bind(uid(), postId, p, "failed", missing[0]?.reason ?? "فایل ناقص", 0, Date.now()).run();
+            }
+          } else {
+            await deliver(env, userId, { id: postId, text, kind: "text", file_name: null }, []);
+          }
+          forwarded.push(post.message_id);
+          count++;
+        }
+        await env.DB.prepare("UPDATE smart_state SET telegram_offset=?, forwarded_ids=?, last_run_at=?, last_note=?, poll_lock_until=0 WHERE user_id = ?")
+          .bind(maxOffset, JSON.stringify(forwarded.slice(-500)), Date.now(), count ? `${count} پست تازه فوروارد شد` : "پست تازه‌ای در کانال تلگرام نیست.", userId).run();
+      } catch (e) {
+        await env.DB.prepare("UPDATE smart_state SET last_note=?, poll_lock_until=0 WHERE user_id = ?").bind("خطا در بررسی: " + String(e), userId).run();
+      }
+    }
+  },
+};

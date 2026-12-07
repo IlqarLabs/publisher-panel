@@ -1,0 +1,46 @@
+# Publisher Panel — Ilqar Labs
+# Cloudflare Workers + D1 + R2 + Cron Triggers. Free tier only.
+# Deploy: `npx wrangler login` (or CLOUDFLARE_API_TOKEN) then `npm run deploy`.
+# See DEPLOY.md. NEVER put real bot tokens in this file or in git.
+
+name = "publisher-panel"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+# --- D1 ---
+# The user's account already has a D1 database named "ilqar" (seen in the
+# dashboard Recents, 2026-12-07). Reuse it if it is empty / for this project:
+#   npx wrangler d1 list
+#   npx wrangler d1 execute ilqar --file=./migrations/0001_init.sql
+# If it is already used by something else, create a dedicated one instead:
+#   npx wrangler d1 create publisher-panel
+# and replace database_id below with the new id.
+[[d1_databases]]
+binding = "DB"
+database_name = "ilqar"
+database_id = "REPLACE_WITH_D1_ID_FROM_WRANGLER_D1_LIST"
+
+# --- R2 (file storage: uploads up to 50 MB, compressed variants) ---
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "publisher-panel-files"
+# Create once: npx wrangler r2 bucket create publisher-panel-files
+
+# --- Cron: smart publishing poll ---
+# Workers Cron minimum interval is 1 minute (NOT 15 seconds — the Muse panel
+# polls every 15s). The poll below is therefore 1-minute cadence; inside one
+# run it processes Telegram updates in strict order and pre-applies the
+# Telegram link-button edit before any download, so the visible delay is
+# ~1 min worst case, typically seconds. See src/lib/smart.ts and DEPLOY.md
+# "Why not 15 seconds" for the honest trade-off and the paid/Workers-Durable-
+# Objects option if sub-minute polling is ever required.
+[triggers]
+crons = ["* * * * *"]
+
+# --- Secrets (set via dashboard / `wrangler secret put`, NEVER in git) ---
+# SESSION_SECRET   — signs login cookies (random 32+ bytes)
+# TOKEN_KEY        — AES-GCM key (base64, 32 bytes) that encrypts per-user
+#                    bot tokens at rest in D1. Rotate = re-enter tokens.
+# ADMIN_EMAIL      — javad.rashidi.1995@gmail.com (single-owner v1 account)
+# EITAAYAR_API_URL — default https://eitaayar.ir/api (override if it moves)

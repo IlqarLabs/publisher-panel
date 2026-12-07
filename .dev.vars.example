@@ -1,0 +1,5 @@
+# Copy to .dev.vars for `wrangler dev`. NEVER commit .dev.vars.
+# Generate TOKEN_KEY: openssl rand -base64 32
+SESSION_SECRET="change-me-random-32-bytes"
+TOKEN_KEY="change-me-base64-32-bytes"
+ADMIN_EMAIL="javad.rashidi.1995@gmail.com"
