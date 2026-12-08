@@ -353,7 +353,12 @@ export default {
     }
     if (path === "/api/smart-status" && req.method === "GET") {
       const row: any = await env.DB.prepare("SELECT * FROM smart_state WHERE user_id = ?").bind(userId).first();
-      return json({ ok: true, lastRunAt: row?.last_run_at ?? null, lastNote: row?.last_note ?? null, offset: row?.telegram_offset ?? 0, webhookActive: !!row?.webhook_active });
+      const settings = await getSettings(env, userId);
+      return json({ ok: true, lastRunAt: row?.last_run_at ?? null, lastNote: row?.last_note ?? null, offset: row?.telegram_offset ?? 0, webhookActive: !!row?.webhook_active, smartEnabled: settings.smart_enabled !== "0" });
+    }
+    if (path === "/api/settings" && req.method === "GET") {
+      if (ownerOnly) return json({ ok: false, error: "فقط مالک می‌تواند تنظیمات را ببیند" }, 403);
+      return json({ ok: true, settings: await getSettings(env, userId) });
     }
     if (path === "/api/settings" && req.method === "POST") {
       if (ownerOnly) return json({ ok: false, error: "فقط مالک می‌تواند تنظیمات را تغییر دهد" }, 403);
@@ -374,11 +379,13 @@ export default {
       const userId = (u as any).user_id;
       const state: any = await env.DB.prepare("SELECT * FROM smart_state WHERE user_id = ?").bind(userId).first();
       if (!state) continue;
+      // Master switch: when smart publishing is off, skip entirely — no
+      // lock, no Telegram call, so a second panel can own the same bot.
+      const settings = await getSettings(env, userId);
+      if (settings.smart_enabled === "0") continue;
       if (Date.now() < (state.poll_lock_until ?? 0)) continue; // one poll at a time
       await env.DB.prepare("UPDATE smart_state SET poll_lock_until = ? WHERE user_id = ?").bind(Date.now() + 90_000, userId).run();
       try {
-        const settings = await getSettings(env, userId);
-        if (settings.smart_enabled === "0") continue;
         const token = await getToken(env, userId, "telegram");
         if (!token) continue;
         const forwarded: number[] = JSON.parse(state.forwarded_ids ?? "[]");

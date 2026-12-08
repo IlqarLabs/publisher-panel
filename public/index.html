@@ -24,6 +24,9 @@
   .grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
   .chform { border:1px solid #334155; border-radius:10px; padding:12px; margin-bottom:12px; }
   .chform h3 { margin:0 0 8px; font-size:15px; }
+  .bigbtn { font-size:16px; padding:14px 20px; width:100%; }
+  .toggle-on { background:#10b981; }
+  .toggle-off { background:#64748b; }
   @media (max-width:600px){ .grid{ grid-template-columns:1fr } }
 </style>
 </head>
@@ -84,7 +87,9 @@
 
   <div class="card">
     <h2>🤖 انتشار هوشمند (تلگرام → بقیه)</h2>
+    <div class="row" id="smartToggleRow" style="margin-bottom:12px"><button id="smartToggle" class="bigbtn toggle-on" onclick="toggleSmart()" style="display:none">✅ انتشار هوشمند: روشن — برای خاموش کردن بزنید</button></div>
     <p id="smartStatus" class="muted">در حال بررسی…</p>
+    <p class="muted">وقتی خاموش است، پنل دیگر پست‌های تلگرام را برنمی‌دارد — برای تست پنل دیگر، همین‌جا خاموشش کن تا هر دو پنل هم‌زمان یک ربات را پول نکنند و پست‌ها دو بار فوروارد نشوند.</p>
     <p class="muted">بررسی هر ۱ دقیقه (حداقل کرون Cloudflare). دکمه لینک زیر پیام تلگرام اول ساخته می‌شود، بعد فایل فوروارد می‌شود. فایل بالای ۲۰ مگابایت را ربات تلگرام تحویل نمی‌دهد — چنین پستی «فایل ناقص» ثبت می‌شود و کامل کردنش یعنی اصل فایل را یک بار از همین پنل همراه با انتشار بفرستید، نه اینکه فقط کپشن برود.</p>
   </div>
 
@@ -136,7 +141,10 @@ function applyRole() {
   document.getElementById("channelsCard").style.display = isAdmin ? "none" : "";
   document.getElementById("settingsCard").style.display = isAdmin ? "none" : "";
   document.getElementById("adminsCard").style.display = (meRole === "owner") ? "" : "none";
-  if (meRole === "owner") loadAdmins();
+  // The smart on/off switch is owner-only too — admins only see the status.
+  const st = document.getElementById("smartToggleRow");
+  if (st) st.style.display = isAdmin ? "none" : "";
+  if (meRole === "owner") { loadAdmins(); loadGeneralSettings(); }
 }
 async function loadMe() {
   try {
@@ -278,10 +286,60 @@ async function saveSettings() {
     }) });
   } catch (e) { msg.textContent = "خطا در اتصال به سرور — دوباره تلاش کنید."; return; }
   msg.textContent = r.ok ? "تنظیمات ذخیره شد ✅" : ("❌ " + (r.error || "ذخیره ناموفق بود"));
+  if (r.ok) { smartOn = document.getElementById("smartEnabled").checked; renderSmartToggle(); loadSmart(); }
+}
+// Master on/off switch for smart publishing — one click, owner only.
+// Default is ON (smart_enabled is only "0" when explicitly turned off).
+let smartOn = true;
+function renderSmartToggle() {
+  const btn = document.getElementById("smartToggle");
+  if (!btn) return;
+  btn.textContent = smartOn ? "✅ انتشار هوشمند: روشن — برای خاموش کردن بزنید" : "⏸️ انتشار هوشمند: خاموش — برای روشن کردن بزنید";
+  btn.className = "bigbtn " + (smartOn ? "toggle-on" : "toggle-off");
+  const cb = document.getElementById("smartEnabled");
+  if (cb) cb.checked = smartOn;
+}
+async function toggleSmart() {
+  if (meRole === "admin") return;
+  const btn = document.getElementById("smartToggle");
+  const target = smartOn ? "0" : "1";
+  if (btn) btn.disabled = true;
+  let r;
+  try { r = await api("/api/settings", { method: "POST", body: JSON.stringify({ smart_enabled: target }) }); }
+  catch (e) {
+    document.getElementById("smartStatus").textContent = "خطا در اتصال به سرور — دوباره تلاش کنید.";
+    if (btn) btn.disabled = false;
+    return;
+  }
+  if (btn) btn.disabled = false;
+  if (!r.ok) { document.getElementById("smartStatus").textContent = "❌ " + (r.error || "تغییر وضعیت ناموفق بود"); return; }
+  smartOn = target === "1";
+  renderSmartToggle();
+  loadSmart();
+}
+async function loadGeneralSettings() {
+  try {
+    const r = await api("/api/settings");
+    if (r.ok && r.settings) {
+      if (typeof r.settings.smart_enabled !== "undefined") { smartOn = r.settings.smart_enabled !== "0"; renderSmartToggle(); }
+      if (r.settings.compress_target_mb) document.getElementById("compressTarget").value = r.settings.compress_target_mb;
+    }
+  } catch (e) { /* not logged in / not owner — keep defaults */ }
 }
 async function loadSmart() {
-  const r = await api("/api/smart-status");
-  document.getElementById("smartStatus").textContent = r.ok ? ("آخرین بررسی: " + (r.lastNote||"—")) : (r.error||"");
+  let r = {};
+  try { r = await api("/api/smart-status"); } catch (e) { r = {}; }
+  const el = document.getElementById("smartStatus");
+  const btn = document.getElementById("smartToggle");
+  if (!r.ok) {
+    el.textContent = r.error || "وارد شوید";
+    if (btn) btn.style.display = "none";
+    return;
+  }
+  if (btn) btn.style.display = (meRole === "admin") ? "none" : "";
+  if (typeof r.smartEnabled === "boolean") smartOn = r.smartEnabled;
+  renderSmartToggle();
+  el.textContent = "آخرین بررسی: " + (r.lastNote || "—") + (smartOn ? "" : " — انتشار هوشمند خاموش است؛ پست‌های تلگرام فوروارد نمی‌شوند.");
 }
 async function loadPosts() {
   const r = await api("/api/posts");
