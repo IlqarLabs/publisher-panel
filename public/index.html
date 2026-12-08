@@ -33,6 +33,11 @@
 <body>
 <header><h1>📣 پنل انتشار همزمان</h1><span class="muted">Ilqar Labs — تلگرام • بله • روبیکا • ایتا <span id="roleBadge" class="badge" style="display:none"></span></span></header>
 <main>
+  <div class="card" id="topSmartCard" style="display:none">
+    <button id="smartToggle" class="bigbtn toggle-on" onclick="toggleSmart()">✅ انتشار هوشمند: روشن — برای خاموش کردن بزنید</button>
+    <p class="muted" style="margin:10px 0 0">وقتی خاموش است، پنل دیگر پست‌های تلگرام را برنمی‌دارد — برای تست پنل دیگر، همین‌جا خاموشش کن تا هر دو پنل هم‌زمان یک ربات را پول نکنند و پست‌ها دو بار فوروارد نشوند.</p>
+  </div>
+
   <div class="card" id="loginCard">
     <h2>ورود</h2>
     <div class="row"><input id="email" type="email" placeholder="ایمیل" style="flex:1"><input id="password" type="password" placeholder="رمز عبور" style="flex:1"><button onclick="login()">ورود</button></div>
@@ -87,9 +92,7 @@
 
   <div class="card">
     <h2>🤖 انتشار هوشمند (تلگرام → بقیه)</h2>
-    <div class="row" id="smartToggleRow" style="margin-bottom:12px"><button id="smartToggle" class="bigbtn toggle-on" onclick="toggleSmart()" style="display:none">✅ انتشار هوشمند: روشن — برای خاموش کردن بزنید</button></div>
     <p id="smartStatus" class="muted">در حال بررسی…</p>
-    <p class="muted">وقتی خاموش است، پنل دیگر پست‌های تلگرام را برنمی‌دارد — برای تست پنل دیگر، همین‌جا خاموشش کن تا هر دو پنل هم‌زمان یک ربات را پول نکنند و پست‌ها دو بار فوروارد نشوند.</p>
     <p class="muted">بررسی هر ۱ دقیقه (حداقل کرون Cloudflare). دکمه لینک زیر پیام تلگرام اول ساخته می‌شود، بعد فایل فوروارد می‌شود. فایل بالای ۲۰ مگابایت را ربات تلگرام تحویل نمی‌دهد — چنین پستی «فایل ناقص» ثبت می‌شود و کامل کردنش یعنی اصل فایل را یک بار از همین پنل همراه با انتشار بفرستید، نه اینکه فقط کپشن برود.</p>
   </div>
 
@@ -141,8 +144,8 @@ function applyRole() {
   document.getElementById("channelsCard").style.display = isAdmin ? "none" : "";
   document.getElementById("settingsCard").style.display = isAdmin ? "none" : "";
   document.getElementById("adminsCard").style.display = (meRole === "owner") ? "" : "none";
-  // The smart on/off switch is owner-only too — admins only see the status.
-  const st = document.getElementById("smartToggleRow");
+  // The smart on/off switch (top card) is owner-only too — admins only see the status.
+  const st = document.getElementById("topSmartCard");
   if (st) st.style.display = isAdmin ? "none" : "";
   if (meRole === "owner") { loadAdmins(); loadGeneralSettings(); }
 }
@@ -330,13 +333,13 @@ async function loadSmart() {
   let r = {};
   try { r = await api("/api/smart-status"); } catch (e) { r = {}; }
   const el = document.getElementById("smartStatus");
-  const btn = document.getElementById("smartToggle");
+  const topCard = document.getElementById("topSmartCard");
   if (!r.ok) {
     el.textContent = r.error || "وارد شوید";
-    if (btn) btn.style.display = "none";
+    if (topCard) topCard.style.display = "none";
     return;
   }
-  if (btn) btn.style.display = (meRole === "admin") ? "none" : "";
+  if (topCard) topCard.style.display = (meRole === "admin") ? "none" : "";
   if (typeof r.smartEnabled === "boolean") smartOn = r.smartEnabled;
   renderSmartToggle();
   el.textContent = "آخرین بررسی: " + (r.lastNote || "—") + (smartOn ? "" : " — انتشار هوشمند خاموش است؛ پست‌های تلگرام فوروارد نمی‌شوند.");
