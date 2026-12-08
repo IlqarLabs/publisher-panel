@@ -76,9 +76,13 @@ async function telegramStyleSend(base: string, token: string, chatId: string, in
       if (input.thumb) form.append("thumb", new Blob([input.thumb], { type: "image/jpeg" }), "cover.jpg");
     }
   }
+  // A 20–50 MB file upload to Telegram/Bale routinely exceeds 30s, so a
+  // media send gets 60s per attempt (text stays at 30s). The old 30s cap
+  // made large composer uploads fail on every attempt.
+  const timeoutMs = input.file ? 60_000 : 30_000;
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const { status, json } = await fetchJson(`${base}/bot${token}/${method}`, { method: "POST", body: form }, 30_000);
+      const { status, json } = await fetchJson(`${base}/bot${token}/${method}`, { method: "POST", body: form }, timeoutMs);
       if (json?.ok) {
         const id = String(json.result?.message_id ?? "");
         if (followUp) {

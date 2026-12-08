@@ -157,6 +157,10 @@ async function deliver(env: Env, userId: string, post: any, files: { kind: strin
   if (file && kind === "audio") {
     meta = parseId3(file.bytes);
     canonicalName = canonicalAudioName(meta, post.file_name ?? "audio.mp3");
+  } else if (!file && variant && kind === "audio") {
+    // Phase-2 publish (variant only): read the tags from the variant bytes.
+    meta = parseId3(variant.bytes);
+    canonicalName = canonicalAudioName(meta, post.file_name ?? "audio.mp3");
   }
   for (const platform of PLATFORMS) {
     if (only && !only.includes(platform)) continue;
@@ -324,15 +328,21 @@ export default {
       let fileName: string | null = null;
       const files: { kind: string; bytes: Uint8Array; name: string; mime: string }[] = [];
       let variant: { kind: string; bytes: Uint8Array; name: string; mime: string } | undefined;
+      let only: Platform[] | undefined;
       if (contentType.includes("multipart/form-data")) {
-        const form = await req.formData();
+        let form: FormData;
+        try { form = await req.formData(); }
+        catch { return json({ ok: false, error: "خواندن فایل ناموفق بود — حجم فایل زیاد است یا اتصال قطع شد؛ دوباره تلاش کنید." }, 400); }
         text = String(form.get("text") ?? "");
+        const onlyRaw = String(form.get("only") ?? "");
+        if (onlyRaw) only = onlyRaw.split(",").map((s) => s.trim()).filter((s) => (PLATFORMS as string[]).includes(s)) as Platform[];
         const f = form.get("file") as File | null;
         if (f && f.size > 0) {
           if (f.size > MAX_UPLOAD_MB * 1024 * 1024) return json({ ok: false, error: `حجم فایل از ${MAX_UPLOAD_MB} مگابایت بیشتر است` }, 400);
           kind = String(form.get("kind") ?? "") || (f.type.startsWith("image/") ? "photo" : f.type.startsWith("audio/") ? "audio" : f.type.startsWith("video/") ? "video" : "document");
           fileName = f.name;
-          files.push({ kind, bytes: new Uint8Array(await f.arrayBuffer()), name: f.name, mime: f.type || "application/octet-stream" });
+          try { files.push({ kind, bytes: new Uint8Array(await f.arrayBuffer()), name: f.name, mime: f.type || "application/octet-stream" }); }
+          catch { return json({ ok: false, error: "خواندن فایل ناموفق بود — اتصال قطع شد؛ دوباره تلاش کنید." }, 400); }
         } else {
           kind = String(form.get("kind") ?? "text") || "text";
         }
@@ -340,7 +350,8 @@ export default {
         // original above; Bale/Rubika/Eitaa get this variant (see deliver()).
         const fv = form.get("file_ir") as File | null;
         if (fv && fv.size > 0 && files.length === 1) {
-          variant = { kind, bytes: new Uint8Array(await fv.arrayBuffer()), name: f?.name ?? fv.name, mime: fv.type || files[0].mime };
+          try { variant = { kind, bytes: new Uint8Array(await fv.arrayBuffer()), name: f?.name ?? fv.name, mime: fv.type || files[0].mime }; }
+          catch { return json({ ok: false, error: "خواندن نسخه کم‌حجم ناموفق بود — دوباره تلاش کنید." }, 400); }
         }
       } else {
         const body = await req.json() as any;
@@ -352,8 +363,33 @@ export default {
       const postId = uid();
       await env.DB.prepare("INSERT INTO posts (id, user_id, source, text, kind, file_name, status, created_at) VALUES (?,?,?,?,?,?, 'published', ?)")
         .bind(postId, userId, "panel", text, kind, fileName, Date.now()).run();
-      await deliver(env, userId, { id: postId, text, kind, file_name: fileName }, files, undefined, variant);
-      return json({ ok: true, post_id: postId });
+      await deliver(env, userId, { id: postId, text, kind, file_name: fileName }, files, only, variant);
+      const { results: dels } = await env.DB.prepare("SELECT platform, status, error FROM deliveries WHERE post_id = ?").bind(postId).all();
+      return json({ ok: true, post_id: postId, deliveries: dels ?? [] });
+    }
+
+    // --- Publish phase 2: converted copy to Bale/Rubika/Eitaa only ---
+    // The frontend sends the original to Telegram first (/api/publish with
+    // only=telegram), then this endpoint with the browser-converted smaller
+    // file. Splitting the two uploads is what fixed the silent publish
+    // failure: one request carrying original + variant (e.g. 30MB + 6MB)
+    // could die before the post was even saved. This endpoint never creates
+    // a new post and never touches Telegram — safe to retry on its own.
+    if (path === "/api/publish-variant" && req.method === "POST") {
+      let form: FormData;
+      try { form = await req.formData(); }
+      catch { return json({ ok: false, error: "خواندن فایل ناموفق بود — اتصال قطع شد؛ دوباره تلاش کنید." }, 400); }
+      const postId = String(form.get("post_id") ?? "");
+      const fv = form.get("file_ir") as File | null;
+      if (!postId || !fv || fv.size === 0) return json({ ok: false, error: "پست یا فایل کم‌حجم پیدا نشد — از اول منتشر کنید." }, 400);
+      const post: any = await env.DB.prepare("SELECT * FROM posts WHERE id = ? AND user_id = ?").bind(postId, userId).first();
+      if (!post) return json({ ok: false, error: "پست پیدا نشد" }, 404);
+      let variant: { kind: string; bytes: Uint8Array; name: string; mime: string };
+      try { variant = { kind: post.kind, bytes: new Uint8Array(await fv.arrayBuffer()), name: post.file_name ?? fv.name, mime: fv.type || "application/octet-stream" }; }
+      catch { return json({ ok: false, error: "خواندن نسخه کم‌حجم ناموفق بود — دوباره تلاش کنید." }, 400); }
+      await deliver(env, userId, post, [], ["bale", "rubika", "eitaa"], variant);
+      const { results } = await env.DB.prepare("SELECT platform, status, error FROM deliveries WHERE post_id = ?").bind(postId).all();
+      return json({ ok: true, post_id: postId, deliveries: results ?? [] });
     }
 
     // --- Retry a failed delivery (text posts only) ---

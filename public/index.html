@@ -56,9 +56,10 @@
     <input id="file" type="file">
     <p class="muted" id="fileInfo"></p>
     <div class="row" style="margin-top:12px">
-      <button onclick="publish()">🚀 انتشار همزمان در ۴ کانال</button>
+      <button id="publishBtn" onclick="publish()">🚀 انتشار همزمان در ۴ کانال</button>
       <button class="ghost" onclick="loadPosts()">🔄 تازه‌سازی تاریخچه</button>
     </div>
+    <p class="muted" id="publishMsg"></p>
     <p class="muted">فایل همراه با انتشار مستقیم فوروارد می‌شود و جایی ذخیره نمی‌شود (بدون R2). اگر حجم فایل از هدف فشرده‌سازی (پیش‌فرض ۱۹ مگ) بیشتر باشد، <b>همین‌جا در مرورگر شما</b> تبدیل می‌شود: عکس کوچک‌تر می‌شود، ویدیو ۸۵۴×۴۸۰ با کیفیت حفظ‌شده، صوت MP3 با ۱۲۸k و تگ‌هایش. نسخه اصلی به تلگرام می‌رود و نسخه کم‌حجم به بله/روبیکا/ایتا. فایل‌های کوچک بدون تبدیل و بدون معطلی فرستاده می‌شوند.</p>
   </div>
 
@@ -504,20 +505,91 @@ document.getElementById("file").addEventListener("change", async (e) => {
     setFileInfo(`❌ تبدیل این فایل در مرورگر نشد (${kind === "audio" ? "صدا" : kind === "video" ? "ویدیو" : "عکس"}) — فایل اصلی فقط به تلگرام می‌رود؛ برای بله/روبیکا/ایتا اول با ffmpeg کم‌حجمش کنید یا اینترنت را چک کنید (تبدیل ویدیو/صدا به اینترنت نیاز دارد).`);
   } finally { converting = false; }
 });
+function fileKindOf(f) {
+  return f.type.startsWith("image/") ? "photo" : f.type.startsWith("audio/") ? "audio" : f.type.startsWith("video/") ? "video" : "document";
+}
+// POST a publish form and parse the JSON answer safely. The old publish()
+// did `await fetch(...); await r.json()` with no try/catch — if the upload
+// died mid-way or the server answered with a non-JSON error page, the
+// promise rejected silently and the user saw NOTHING (no alert, no history).
+async function postPublishForm(fd, url) {
+  let r;
+  try { r = await fetch(url, { method: "POST", body: fd }); }
+  catch (e) { throw new Error("ارتباط با سرور برقرار نشد — اینترنت را چک کنید و دوباره تلاش کنید."); }
+  let j = null;
+  try { j = await r.json(); }
+  catch (e) { throw new Error("سرور پاسخ نامعتبر داد (کد " + r.status + ") — دوباره تلاش کنید."); }
+  if (!r.ok || !j.ok) throw new Error(j.error || ("خطای سرور (کد " + r.status + ")"));
+  return j;
+}
+function deliverySummary(list) {
+  if (!list || !list.length) return "";
+  return list.map(d => `${CHANNEL_LABELS[d.platform] || d.platform}: ${d.status === "sent" ? "رسید ✅" : "ناموفق ❌" + (d.error ? " — " + d.error : "")}`).join(" | ");
+}
+// Two-phase publish when a converted copy exists. The old code sent the
+// original AND the converted file in ONE giant request (e.g. 30MB + 6MB);
+// the phone upload plus 4 sequential platform sends in a single Worker
+// request could time out or run out of memory before the post was even
+// saved — and the failure was silent (see postPublishForm). Now:
+//   phase 1: original -> Telegram only (one file, one platform)
+//   phase 2: converted copy -> Bale/Rubika/Eitaa (one file, three platforms)
+// If phase 2 fails, Telegram already has the post: pendingPostId remembers
+// it, so pressing publish again resumes from phase 2 only — never a
+// duplicate Telegram post.
+let pendingPostId = null;
 async function publish() {
-  if (converting) { alert("صبر کنید تبدیل فایل تمام شود…"); return; }
-  const fd = new FormData();
-  fd.append("text", document.getElementById("text").value);
-  if (selectedFile) {
-    fd.append("file", selectedFile);
-    fd.append("kind", selectedFile.type.startsWith("image/") ? "photo" : selectedFile.type.startsWith("audio/") ? "audio" : selectedFile.type.startsWith("video/") ? "video" : "document");
-    // Converted smaller copy for Bale/Rubika/Eitaa (Telegram gets original).
-    if (convertedFile) fd.append("file_ir", convertedFile);
+  const msgEl = document.getElementById("publishMsg");
+  const btn = document.getElementById("publishBtn");
+  const setMsg = (t) => { if (msgEl) msgEl.textContent = t; };
+  if (converting) { setMsg("صبر کنید تبدیل فایل تمام شود…"); return; }
+  if (btn) btn.disabled = true;
+  try {
+    const text = document.getElementById("text").value;
+    if (convertedFile && selectedFile) {
+      if (!pendingPostId) {
+        setMsg("📤 در حال ارسال نسخه اصلی به تلگرام…");
+        const fd1 = new FormData();
+        fd1.append("text", text);
+        fd1.append("file", selectedFile);
+        fd1.append("kind", fileKindOf(selectedFile));
+        fd1.append("only", "telegram");
+        const j1 = await postPublishForm(fd1, "/api/publish");
+        pendingPostId = j1.post_id;
+        setMsg("تلگرام ✅ — در حال ارسال نسخه کم‌حجم به بله/روبیکا/ایتا…");
+      } else {
+        setMsg("در حال ارسال نسخه کم‌حجم به بله/روبیکا/ایتا… (تلگرام قبلاً فرستاده شده)");
+      }
+      const fd2 = new FormData();
+      fd2.append("post_id", pendingPostId);
+      fd2.append("file_ir", convertedFile);
+      const j2 = await postPublishForm(fd2, "/api/publish-variant");
+      const doneId = pendingPostId;
+      pendingPostId = null;
+      setMsg("منتشر شد ✅ — تلگرام: رسید ✅ | " + deliverySummary(j2.deliveries));
+      selectedFile = null; convertedFile = null;
+      document.getElementById("file").value = "";
+      document.getElementById("text").value = "";
+      setFileInfo("");
+    } else {
+      setMsg("📤 در حال انتشار…");
+      const fd = new FormData();
+      fd.append("text", text);
+      if (selectedFile) { fd.append("file", selectedFile); fd.append("kind", fileKindOf(selectedFile)); }
+      const j = await postPublishForm(fd, "/api/publish");
+      setMsg("منتشر شد ✅ — " + deliverySummary(j.deliveries));
+      selectedFile = null; convertedFile = null;
+      document.getElementById("file").value = "";
+      document.getElementById("text").value = "";
+      setFileInfo("");
+    }
+  } catch (e) {
+    setMsg("❌ " + (e.message || "انتشار ناموفق بود") + (pendingPostId
+      ? " — تلگرام فرستاده شده؛ دوباره «انتشار» را بزنید تا فقط بله/روبیکا/ایتا فرستاده شوند (تلگرام دوباره نمی‌رود)."
+      : " — دوباره تلاش کنید."));
+  } finally {
+    if (btn) btn.disabled = false;
+    loadPosts();
   }
-  const r = await fetch("/api/publish", { method:"POST", body: fd });
-  const j = await r.json();
-  alert(j.ok ? "منتشر شد ✅" : ("❌ " + (j.error||"خطا")));
-  selectedFile = null; convertedFile = null; document.getElementById("file").value = ""; document.getElementById("fileInfo").textContent = ""; loadPosts();
 }
 loadMe(); loadChannels(); loadPosts(); loadSmart();
 </script>
