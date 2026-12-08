@@ -259,20 +259,27 @@ export async function sendToPlatform(platform: Platform, creds: { token: string;
   }
 }
 
-/** Connection test: Telegram/Bale getMe, Rubika getMe (POST), EitaaYar getMe. */
+/** Connection test: Telegram/Bale getMe, Rubika getMe (POST), EitaaYar getMe.
+ * Rubika getMe is a real method (rubika.ir/botapi/methods: POST, no params,
+ * output field `bot`) — its response is {data:{bot:{username,...}}}, so the
+ * name lives under data.bot, not data.username. */
 export async function testConnection(platform: Platform, token: string, eitaaApiUrl?: string): Promise<{ ok: boolean; name?: string; error?: string }> {
   try {
     if (platform === "rubika") {
       const { json } = await fetchJson(`https://botapi.rubika.ir/v3/${token}/getMe`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }, 20_000);
-      return json?.data ? { ok: true, name: json.data.username } : { ok: false, error: "توکن روبیکا معتبر نیست" };
+      const bot = json?.data?.bot ?? json?.data;
+      if (json?.data && bot) return { ok: true, name: bot.username ?? bot.first_name ?? json.data.username };
+      return { ok: false, error: "توکن روبیکا معتبر نیست" };
     }
     if (platform === "eitaa") {
       const { json } = await fetchJson(`${(eitaaApiUrl ?? "https://eitaayar.ir/api").replace(/\/$/, "")}/getMe`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token }) }, 20_000);
-      return json?.ok ? { ok: true } : { ok: false, error: "توکن ایتایار معتبر نیست" };
+      return json?.ok ? { ok: true } : { ok: false, error: json?.message ?? json?.error ?? "توکن ایتایار معتبر نیست" };
     }
     const base = platform === "telegram" ? "https://api.telegram.org" : "https://tapi.bale.ai";
-    const { json } = await fetchJson(`${base}/bot${token}/getMe`, { method: "GET" }, 20_000);
-    return json?.ok ? { ok: true, name: json.result?.username } : { ok: false, error: "توکن معتبر نیست" };
+    const { status, json } = await fetchJson(`${base}/bot${token}/getMe`, { method: "GET" }, 20_000);
+    if (json?.ok) return { ok: true, name: json.result?.username };
+    if (status === 401) return { ok: false, error: "توکن اشتباه است (خطای ۴۰۱ تلگرام/بله)" };
+    return { ok: false, error: json?.description ?? "توکن معتبر نیست" };
   } catch {
     return { ok: false, error: "ارتباط برقرار نشد؛ دوباره تلاش کنید." };
   }

@@ -287,9 +287,14 @@ export default {
     }
     if (path === "/api/test-connection" && req.method === "POST") {
       if (ownerOnly) return json({ ok: false, error: "فقط مالک" }, 403);
-      const { platform } = await req.json() as any;
-      const token = await getToken(env, userId, platform);
-      if (!token) return json({ ok: false, error: "توکن وارد نشده است" }, 400);
+      const { platform, token: bodyToken } = await req.json() as any;
+      // A token in the request body is tested as-is (never saved); otherwise
+      // fall back to the stored token. This lets "تست اتصال" work right after
+      // typing a token, without a separate save first.
+      const token = (typeof bodyToken === "string" && bodyToken.trim())
+        ? bodyToken.trim()
+        : await getToken(env, userId, platform);
+      if (!token) return json({ ok: false, error: "اول توکن را وارد و «ذخیره» را بزنید، بعد «تست اتصال»" }, 400);
       return json(await testConnection(platform, token, env.EITAAYAR_API_URL));
     }
 

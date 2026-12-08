@@ -56,7 +56,7 @@
 
   <div class="card" id="channelsCard">
     <h2>⚙️ تنظیمات کانال‌ها</h2>
-    <p class="muted">برای هر کانال توکن و آدرس را وارد کنید و «ذخیره» را بزنید. توکن‌ها فقط در همین پنل وارد می‌شوند و رمزنگاری‌شده در D1 ذخیره می‌شوند؛ هرگز در کد یا گیت نمی‌روند. اگر توکن را خالی بگذارید، توکن قبلی (در صورت وجود) حفظ می‌شود. روبیکا: شناسه کانال GUID (c0…) لازم است. ایتا: توکن ایتایار + شناسه عددی کانال.</p>
+    <p class="muted">برای هر کانال توکن و آدرس را وارد کنید و «ذخیره» را بزنید — «تست اتصال» هم خودش اول توکن را ذخیره می‌کند، پس لازم نیست جدا «ذخیره» را بزنید. توکن‌ها فقط در همین پنل وارد می‌شوند و رمزنگاری‌شده در D1 ذخیره می‌شوند؛ هرگز در کد یا گیت نمی‌روند. اگر توکن را خالی بگذارید، توکن قبلی (در صورت وجود) حفظ می‌شود. روبیکا: شناسه کانال GUID (c0…) لازم است. ایتا: توکن ایتایار + شناسه عددی کانال.</p>
     <div id="channels"></div>
   </div>
 
@@ -205,13 +205,13 @@ async function loadChannels() {
   (r.channels || []).forEach(c => { savedChannels[c.platform] = c; });
   renderChannelForms();
 }
-async function saveChannel(platform) {
-  const msg = document.getElementById(`ch-${platform}-msg`);
+// Saves a channel form; returns {ok, error}. On success the forms are
+// re-rendered (loadChannels), so callers must re-query #ch-…-msg afterwards.
+async function doSaveChannel(platform) {
   const address = document.getElementById(`ch-${platform}-address`).value.trim();
   const token = document.getElementById(`ch-${platform}-token`).value.trim();
-  if (!address) { msg.textContent = "آدرس کانال را وارد کنید."; return; }
-  if (!token && !savedChannels[platform]?.token_hint) { msg.textContent = "توکن را وارد کنید — هنوز توکنی برای این کانال ثبت نشده است."; return; }
-  msg.textContent = "در حال ذخیره…";
+  if (!address) return { ok: false, error: "آدرس کانال را وارد کنید." };
+  if (!token && !savedChannels[platform]?.token_hint) return { ok: false, error: "توکن را وارد کنید — هنوز توکنی برای این کانال ثبت نشده است." };
   let r;
   try {
     r = await api("/api/channels", { method: "POST", body: JSON.stringify({
@@ -220,17 +220,52 @@ async function saveChannel(platform) {
       channel_link: document.getElementById(`ch-${platform}-link`).value.trim(),
       link_finder_url: document.getElementById(`ch-${platform}-finder`).value.trim(),
     }) });
-  } catch (e) { msg.textContent = "خطا در اتصال به سرور — دوباره تلاش کنید."; return; }
-  if (r.ok) { msg.textContent = "ذخیره شد ✅"; document.getElementById(`ch-${platform}-token`).value = ""; await loadChannels(); }
-  else msg.textContent = "❌ " + (r.error || "ذخیره ناموفق بود");
+  } catch (e) { return { ok: false, error: "خطا در اتصال به سرور — دوباره تلاش کنید." }; }
+  if (!r.ok) return { ok: false, error: r.error || "ذخیره ناموفق بود" };
+  await loadChannels();
+  return { ok: true };
+}
+async function saveChannel(platform) {
+  const msg = document.getElementById(`ch-${platform}-msg`);
+  msg.textContent = "در حال ذخیره…";
+  const res = await doSaveChannel(platform);
+  // loadChannels() re-rendered the forms, so re-query the message element.
+  const m2 = document.getElementById(`ch-${platform}-msg`);
+  if (m2) m2.textContent = res.ok ? "ذخیره شد ✅" : ("❌ " + res.error);
 }
 async function testChannel(platform) {
+  const tokenField = document.getElementById(`ch-${platform}-token`);
+  const typedToken = tokenField ? tokenField.value.trim() : "";
+  // If a token is typed but not saved yet, save it first — testing an
+  // unsaved token used to fail with "توکن وارد نشده است".
+  if (typedToken) {
+    const msg0 = document.getElementById(`ch-${platform}-msg`);
+    if (msg0) msg0.textContent = "در حال ذخیره توکن و تست اتصال…";
+    const saved = await doSaveChannel(platform);
+    if (!saved.ok) {
+      const m = document.getElementById(`ch-${platform}-msg`);
+      if (m) m.textContent = "❌ " + saved.error;
+      return;
+    }
+  } else if (!savedChannels[platform]?.token_hint) {
+    const msg = document.getElementById(`ch-${platform}-msg`);
+    if (msg) msg.textContent = "اول توکن را وارد و «ذخیره» را بزنید، بعد «تست اتصال»";
+    return;
+  }
   const msg = document.getElementById(`ch-${platform}-msg`);
-  msg.textContent = "در حال تست اتصال…";
+  if (msg) msg.textContent = "در حال تست اتصال…";
   let r;
-  try { r = await api("/api/test-connection", { method: "POST", body: JSON.stringify({ platform }) }); }
-  catch (e) { msg.textContent = "خطا در اتصال به سرور — دوباره تلاش کنید."; return; }
-  msg.textContent = r.ok ? `اتصال برقرار شد ✅${r.name ? " — @" + r.name : ""}` : ("❌ " + (r.error || "اتصال ناموفق بود"));
+  try {
+    // Send the typed token too: the backend tests it as-is without saving,
+    // so the test works even if the save above was skipped.
+    r = await api("/api/test-connection", { method: "POST", body: JSON.stringify({ platform, token: typedToken || undefined }) });
+  } catch (e) {
+    const m = document.getElementById(`ch-${platform}-msg`);
+    if (m) m.textContent = "خطا در اتصال به سرور — دوباره تلاش کنید.";
+    return;
+  }
+  const m2 = document.getElementById(`ch-${platform}-msg`);
+  if (m2) m2.textContent = r.ok ? `اتصال برقرار شد ✅${r.name ? " — @" + r.name : ""}` : ("❌ " + (r.error || "اتصال ناموفق بود"));
 }
 async function saveSettings() {
   const msg = document.getElementById("settingsMsg");
