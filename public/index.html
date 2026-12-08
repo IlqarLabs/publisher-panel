@@ -28,7 +28,7 @@
 </style>
 </head>
 <body>
-<header><h1>📣 پنل انتشار همزمان</h1><span class="muted">Ilqar Labs — تلگرام • بله • روبیکا • ایتا</span></header>
+<header><h1>📣 پنل انتشار همزمان</h1><span class="muted">Ilqar Labs — تلگرام • بله • روبیکا • ایتا <span id="roleBadge" class="badge" style="display:none"></span></span></header>
 <main>
   <div class="card" id="loginCard">
     <h2>ورود</h2>
@@ -54,13 +54,13 @@
     <p class="muted">فایل همراه با انتشار مستقیم فوروارد می‌شود و جایی ذخیره نمی‌شود (بدون R2). فایل‌های بزرگ برای بله/روبیکا/ایتا کم‌حجم می‌شوند؛ کاور، نام اثر و نام هنرمند حفظ می‌شود. نسخه اصلی به تلگرام می‌رود.</p>
   </div>
 
-  <div class="card">
+  <div class="card" id="channelsCard">
     <h2>⚙️ تنظیمات کانال‌ها</h2>
     <p class="muted">برای هر کانال توکن و آدرس را وارد کنید و «ذخیره» را بزنید. توکن‌ها فقط در همین پنل وارد می‌شوند و رمزنگاری‌شده در D1 ذخیره می‌شوند؛ هرگز در کد یا گیت نمی‌روند. اگر توکن را خالی بگذارید، توکن قبلی (در صورت وجود) حفظ می‌شود. روبیکا: شناسه کانال GUID (c0…) لازم است. ایتا: توکن ایتایار + شناسه عددی کانال.</p>
     <div id="channels"></div>
   </div>
 
-  <div class="card">
+  <div class="card" id="settingsCard">
     <h2>⚙️ تنظیمات عمومی</h2>
     <label><input id="smartEnabled" type="checkbox" checked style="width:auto"> انتشار هوشمند فعال باشد (تلگرام → بقیه، بررسی هر ۱ دقیقه)</label>
     <label>هدف فشرده‌سازی فایل‌های بزرگ (مگابایت)</label>
@@ -72,6 +72,14 @@
     </select>
     <div class="row" style="margin-top:12px"><button onclick="saveSettings()">ذخیره تنظیمات عمومی</button></div>
     <p class="muted" id="settingsMsg"></p>
+  </div>
+
+  <div class="card" id="adminsCard" style="display:none">
+    <h2>👥 مدیریت ادمین‌ها</h2>
+    <p class="muted">فقط مالک این بخش را می‌بیند. ادمین با ایمیل و رمز خودش وارد می‌شود، پست می‌گذارد و تاریخچه را می‌بیند — ولی توکن‌ها و تنظیمات را نمی‌بیند و نمی‌تواند تغییر دهد.</p>
+    <div class="row"><input id="adminEmail" type="email" placeholder="ایمیل ادمین" style="flex:1"><input id="adminPassword" type="password" placeholder="رمز عبور ادمین (حداقل ۶ حرف)" style="flex:1"><button onclick="addAdmin()">➕ افزودن ادمین</button></div>
+    <p class="muted" id="adminMsg"></p>
+    <div id="admins"></div>
   </div>
 
   <div class="card">
@@ -118,10 +126,52 @@ async function setupOwner() {
   }
   msg.textContent = "❌ " + (r.error || "ساخت حساب ناموفق بود");
 }
+let meRole = null; // 'owner' | 'admin' | null
+function applyRole() {
+  const isAdmin = meRole === "admin";
+  const badge = document.getElementById("roleBadge");
+  if (meRole) { badge.style.display = ""; badge.textContent = isAdmin ? "ادمین" : "مالک"; }
+  else badge.style.display = "none";
+  // Admins never see channel settings, general settings, or admin management.
+  document.getElementById("channelsCard").style.display = isAdmin ? "none" : "";
+  document.getElementById("settingsCard").style.display = isAdmin ? "none" : "";
+  document.getElementById("adminsCard").style.display = (meRole === "owner") ? "" : "none";
+  if (meRole === "owner") loadAdmins();
+}
+async function loadMe() {
+  try {
+    const r = await api("/api/me");
+    if (r.ok) { meRole = r.role; document.getElementById("loginCard").style.display = "none"; applyRole(); }
+  } catch (e) { /* not logged in */ }
+}
 async function login() {
   const r = await api("/api/login", { method:"POST", body: JSON.stringify({ email: document.getElementById("email").value, password: document.getElementById("password").value }) });
   document.getElementById("loginMsg").textContent = r.ok ? "وارد شدید ✅" : (r.error || "خطا");
-  if (r.ok) { loadChannels(); loadPosts(); loadSmart(); }
+  if (r.ok) { meRole = r.role || "owner"; document.getElementById("loginCard").style.display = "none"; applyRole(); loadChannels(); loadPosts(); loadSmart(); }
+}
+async function loadAdmins() {
+  let r = { admins: [] };
+  try { r = await api("/api/admins"); } catch (e) { return; }
+  const el = document.getElementById("admins");
+  el.innerHTML = (r.admins || []).map(a => `<div class="post"><div>${esc(a.email)}</div><div class="row" style="margin-top:6px"><button class="danger" onclick="removeAdmin('${a.id}')">🗑️ حذف ادمین</button></div></div>`).join("") || '<p class="muted">هنوز ادمینی اضافه نشده است.</p>';
+}
+async function addAdmin() {
+  const msg = document.getElementById("adminMsg");
+  const email = document.getElementById("adminEmail").value.trim();
+  const password = document.getElementById("adminPassword").value;
+  if (!email || password.length < 6) { msg.textContent = "ایمیل معتبر و رمزی با حداقل ۶ حرف وارد کنید."; return; }
+  msg.textContent = "در حال افزودن…";
+  let r;
+  try { r = await api("/api/admins", { method: "POST", body: JSON.stringify({ email, password }) }); }
+  catch (e) { msg.textContent = "خطا در اتصال به سرور — دوباره تلاش کنید."; return; }
+  if (r.ok) { msg.textContent = "ادمین اضافه شد ✅"; document.getElementById("adminEmail").value = ""; document.getElementById("adminPassword").value = ""; loadAdmins(); }
+  else msg.textContent = "❌ " + (r.error || "افزودن ناموفق بود");
+}
+async function removeAdmin(id) {
+  if (!confirm("این ادمین حذف شود؟")) return;
+  const r = await api("/api/admins?id=" + encodeURIComponent(id), { method: "DELETE" });
+  if (r.ok) loadAdmins();
+  else document.getElementById("adminMsg").textContent = "❌ " + (r.error || "حذف ناموفق بود");
 }
 const CHANNEL_DEFAULTS = {
   telegram: { name: "کتابخوانی معنوی", address: "@spiritual_mind", channel_link: "https://t.me/spiritual_mind", link_finder_url: "", addressHint: "آیدی کانال با @ — مثل @spiritual_mind" },
@@ -221,7 +271,7 @@ async function publish() {
   alert(j.ok ? "منتشر شد ✅" : ("❌ " + (j.error||"خطا")));
   selectedFile = null; document.getElementById("file").value = ""; document.getElementById("fileInfo").textContent = ""; loadPosts();
 }
-loadChannels(); loadPosts(); loadSmart();
+loadMe(); loadChannels(); loadPosts(); loadSmart();
 </script>
 </body>
 </html>

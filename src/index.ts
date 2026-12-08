@@ -1,6 +1,9 @@
 // Publisher Panel — Cloudflare Worker entry point.
-// Single-owner v1 (no billing, no multi-user signup yet). Per-user shaped:
-// every query is scoped by user_id; adding signup later = inserting users.
+// Owner + workspace admins (v2): the owner adds their own admin(s); an admin
+// logs in with their own email/password and can publish + view history in
+// the owner's workspace, but CANNOT see tokens or change channels/settings
+// or manage users. Every query is scoped by workspace owner id; adding
+// signup later = inserting users.
 // Env bindings: DB (D1), ASSETS (Static Assets: public/index.html).
 // NO R2: R2 cannot be enabled without a payment card on file and the user
 // has none — files are streamed through the Worker and forwarded
@@ -26,18 +29,34 @@ const PLATFORMS: Platform[] = ["telegram", "bale", "rubika", "eitaa"];
 const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8" } });
 const uid = () => crypto.randomUUID();
 
-async function currentUser(env: Env, req: Request): Promise<string | null> {
+interface AuthUser { id: string; email: string; role: string; ownerId: string | null }
+
+async function currentUser(env: Env, req: Request): Promise<AuthUser | null> {
   const cookie = req.headers.get("cookie") ?? "";
   const m = cookie.match(/(?:^|;\s*)session=([^;]+)/);
   if (!m) return null;
   const userId = await verifySession(env.SESSION_SECRET, m[1]);
   if (!userId) return null;
-  return userId;
+  const row: any = await env.DB.prepare("SELECT id, email, role, owner_id FROM users WHERE id = ?").bind(userId).first();
+  if (!row) return null;
+  // Legacy rows (pre-v2) have no role/owner_id: they are owners.
+  return { id: row.id, email: row.email, role: row.role ?? "owner", ownerId: row.owner_id ?? null };
 }
 
-async function getChannels(env: Env, userId: string) {
+/** The workspace every query is scoped to: the owner themself, or an admin's owner. */
+function workspaceOwnerId(auth: AuthUser): string {
+  return auth.role === "admin" && auth.ownerId ? auth.ownerId : auth.id;
+}
+function isOwner(auth: AuthUser): boolean {
+  return auth.role !== "admin";
+}
+
+async function getChannels(env: Env, userId: string, hideTokens = false) {
   const { results } = await env.DB.prepare("SELECT id, platform, name, address, token_hint, link_finder_url, channel_link, enabled FROM channels WHERE user_id = ?").bind(userId).all();
-  return results ?? [];
+  const rows = (results ?? []) as any[];
+  // Admins must never see even the token hint.
+  if (hideTokens) return rows.map(({ token_hint, ...rest }: any) => rest);
+  return rows;
 }
 
 async function getToken(env: Env, userId: string, platform: Platform): Promise<string | null> {
@@ -140,8 +159,8 @@ export default {
       if (existing) return json({ ok: false, error: "حساب قبلاً ساخته شده است" }, 409);
       const salt = newSalt();
       const id = uid();
-      await env.DB.prepare("INSERT INTO users (id, email, password_hash, password_salt, plan, created_at) VALUES (?,?,?,?,?,?)")
-        .bind(id, email, await hashPassword(password, salt), salt, "owner", Date.now()).run();
+      await env.DB.prepare("INSERT INTO users (id, email, password_hash, password_salt, plan, role, owner_id, created_at) VALUES (?,?,?,?,?,?,NULL,?)")
+        .bind(id, email, await hashPassword(password, salt), salt, "owner", "owner", Date.now()).run();
       await env.DB.prepare("INSERT OR IGNORE INTO smart_state (user_id) VALUES (?)").bind(id).run();
       return json({ ok: true });
     }
@@ -151,15 +170,54 @@ export default {
       if (!user || (await hashPassword(password, user.password_salt)) !== user.password_hash) return json({ ok: false, error: "ایمیل یا رمز اشتباه است" }, 401);
       const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
       const cookie = await signSession(env.SESSION_SECRET, user.id, exp);
-      return new Response(JSON.stringify({ ok: true }), { headers: { "content-type": "application/json", "set-cookie": `session=${cookie}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${30 * 24 * 3600}` } });
+      const role = user.role ?? "owner";
+      return new Response(JSON.stringify({ ok: true, role, email: user.email }), { headers: { "content-type": "application/json", "set-cookie": `session=${cookie}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${30 * 24 * 3600}` } });
     }
 
-    const userId = await currentUser(env, req);
-    if (!userId) return json({ ok: false, error: "وارد شوید" }, 401);
+    const auth = await currentUser(env, req);
+    if (!auth) return json({ ok: false, error: "وارد شوید" }, 401);
+    // Workspace scoping: an admin works inside their owner's workspace.
+    const userId = workspaceOwnerId(auth);
+    const ownerOnly = !isOwner(auth);
 
-    // --- Channels ---
-    if (path === "/api/channels" && req.method === "GET") return json({ ok: true, channels: await getChannels(env, userId) });
+    // --- Who am I (role for the frontend) ---
+    if (path === "/api/me" && req.method === "GET") {
+      return json({ ok: true, email: auth.email, role: auth.role, isAdmin: auth.role === "admin" });
+    }
+
+    // --- Admin management (owner only) ---
+    // The owner creates an admin with their own email/password; the admin
+    // logs in with the same /api/login and works in the owner's workspace.
+    if (path === "/api/admins" && req.method === "GET") {
+      if (ownerOnly) return json({ ok: false, error: "فقط مالک" }, 403);
+      const { results } = await env.DB.prepare("SELECT id, email, created_at FROM users WHERE owner_id = ? AND role = 'admin' ORDER BY created_at").bind(auth.id).all();
+      return json({ ok: true, admins: results ?? [] });
+    }
+    if (path === "/api/admins" && req.method === "POST") {
+      if (ownerOnly) return json({ ok: false, error: "فقط مالک" }, 403);
+      const { email, password } = await req.json() as any;
+      if (typeof email !== "string" || !email.includes("@")) return json({ ok: false, error: "ایمیل معتبر نیست" }, 400);
+      if (typeof password !== "string" || password.length < 6) return json({ ok: false, error: "رمز عبور باید حداقل ۶ حرف باشد" }, 400);
+      const existing: any = await env.DB.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
+      if (existing) return json({ ok: false, error: "این ایمیل قبلاً ثبت شده است" }, 409);
+      const salt = newSalt();
+      const id = uid();
+      await env.DB.prepare("INSERT INTO users (id, email, password_hash, password_salt, plan, role, owner_id, created_at) VALUES (?,?,?,?,?,?,?,?)")
+        .bind(id, email, await hashPassword(password, salt), salt, "admin", "admin", auth.id, Date.now()).run();
+      return json({ ok: true });
+    }
+    if (path === "/api/admins" && req.method === "DELETE") {
+      if (ownerOnly) return json({ ok: false, error: "فقط مالک" }, 403);
+      const id = url.searchParams.get("id");
+      if (!id) return json({ ok: false, error: "شناسه ادمین لازم است" }, 400);
+      await env.DB.prepare("DELETE FROM users WHERE id = ? AND owner_id = ? AND role = 'admin'").bind(id, auth.id).run();
+      return json({ ok: true });
+    }
+
+    // --- Channels (admins: read-only, token hint hidden; writes are owner-only) ---
+    if (path === "/api/channels" && req.method === "GET") return json({ ok: true, channels: await getChannels(env, userId, ownerOnly) });
     if (path === "/api/channels" && req.method === "POST") {
+      if (ownerOnly) return json({ ok: false, error: "فقط مالک می‌تواند کانال‌ها را تغییر دهد" }, 403);
       const { platform, name, address, token, link_finder_url, channel_link } = await req.json() as any;
       if (!PLATFORMS.includes(platform)) return json({ ok: false, error: "پلتفرم نامعتبر" }, 400);
       const key = await importTokenKey(env.TOKEN_KEY);
@@ -172,6 +230,7 @@ export default {
       return json({ ok: true });
     }
     if (path === "/api/test-connection" && req.method === "POST") {
+      if (ownerOnly) return json({ ok: false, error: "فقط مالک" }, 403);
       const { platform } = await req.json() as any;
       const token = await getToken(env, userId, platform);
       if (!token) return json({ ok: false, error: "توکن وارد نشده است" }, 400);
@@ -236,6 +295,7 @@ export default {
       return json({ ok: true, lastRunAt: row?.last_run_at ?? null, lastNote: row?.last_note ?? null, offset: row?.telegram_offset ?? 0, webhookActive: !!row?.webhook_active });
     }
     if (path === "/api/settings" && req.method === "POST") {
+      if (ownerOnly) return json({ ok: false, error: "فقط مالک می‌تواند تنظیمات را تغییر دهد" }, 403);
       const body = await req.json() as any;
       for (const [k, v] of Object.entries(body)) {
         await env.DB.prepare("INSERT INTO settings (user_id, key, value) VALUES (?,?,?) ON CONFLICT(user_id, key) DO UPDATE SET value=excluded.value").bind(userId, k, String(v)).run();
@@ -247,7 +307,8 @@ export default {
 
   /** Cron trigger: 1-minute smart-publish poll (see smart.ts for the full contract). */
   async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
-    const { results } = await env.DB.prepare("SELECT user_id FROM users").all();
+    // Only owners have a workspace to poll; admins share their owner's.
+    const { results } = await env.DB.prepare("SELECT id AS user_id FROM users WHERE owner_id IS NULL").all();
     for (const u of results ?? []) {
       const userId = (u as any).user_id;
       const state: any = await env.DB.prepare("SELECT * FROM smart_state WHERE user_id = ?").bind(userId).first();
