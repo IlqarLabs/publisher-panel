@@ -3,28 +3,23 @@
 ## 0. پیش‌نیاز
 - حساب Cloudflare با ایمیل `javad.rashidi.1995@gmail.com` (وارد شده: داشبورد https://dash.cloudflare.com/1a7adfd2b1205e1cfb5b326edb3d8c48/home)
 - Node 18+ و `npm i -g wrangler` یا `npx wrangler`
-- **گیت‌هاب:** ریپو هنوز ساخته نشده است — GitHub App نمی‌تواند ریپو بسازد (403: «You need admin access to the organization»). مالک سازمان باید ریپو را بسازد:
-  1. https://github.com/organizations/IlqarLabs/repositories/new → نام `publisher-panel` → Public → Create
-  2. بعد کد این پوشه را پوش کنید (دستورها پایین)، یا در GitHub Desktop / وب، فایل‌ها را بارگذاری کنید.
-  3. بعد از ساخت ریپو، در GitHub App نصب‌شده Muse، همان ریپو را انتخاب کنید تا دسترسی داشته باشد.
+- **بدون R2 (نسخه 0.2):** R2 برای فعال‌سازی کارت بانکی می‌خواهد و مالک کارتی ندارد — این نسخه هیچ باکت R2 نمی‌سازد و نیازی به آن ندارد. فایل‌ها مستقیم از Worker فوروارد می‌شوند.
+- **گیت‌هاب:** ریپو ساخته شده است: https://github.com/IlqarLabs/publisher-panel (اپ GitHub «Meta Muse AI» روی سازمان IlqarLabs نصب شده، دسترسی All repositories).
 
-## 1. پوش کد به گیت‌هاب (بعد از ساخت ریپو)
+## 1. پوش کد به گیت‌هاب
 ```bash
 cd ~/workspace/cloudflare-panel
-git init && git add -A && git commit -m "Publisher Panel v0.1 — Cloudflare Workers + D1 + R2"
-git branch -M main
-git remote add origin https://github.com/IlqarLabs/publisher-panel.git
-git push -u origin main
+git add -A && git commit -m "Publisher Panel v0.2 — no R2, stream-through Worker"
+git push origin main
 ```
 
 ## 2. ورود به Cloudflare و اتصال
 ```bash
-npx wrangler login            # مرورگر باز می‌شود؛ با همان ایمیل وارد شوید
-npx wrangler d1 list          # D1 موجود "ilqar" را ببینید و database_id آن را در wrangler.toml بگذارید
-# اگر ilqar برای کار دیگری است:
-npx wrangler d1 create publisher-panel   # و database_id جدید را جایگزین کنید
-npx wrangler r2 bucket create publisher-panel-files
+export CLOUDFLARE_API_TOKEN="<token>"   # توکن «Wrangler Workers Deployment» (Workers/D1 Edit)
+npx wrangler whoami
+npx wrangler d1 list          # D1 موجود "ilqar" (d67a2996-…) — database_id آن از قبل در wrangler.toml است
 npx wrangler d1 execute DB --remote --file=./migrations/0001_init.sql
+# توجه: R2 در این نسخه نیست — دستور r2 bucket create لازم نیست.
 ```
 
 ## 3. Secrets (هرگز در گیت نروند)
@@ -55,8 +50,6 @@ npm run deploy
 Workers → Custom Domains → `panel.ilqarlabs.com` (دامنه ilqarlabs.com هنوز ثبت نشده؛ اول دامنه را ثبت کنید، بعد DNS را به Cloudflare بدهید).
 
 ## 7. چه چیزی هنوز دستی است
-- ساخت ریپو در گیت‌هاب (بند 0) — دسترسی App کافی نیست.
-- `database_id` در wrangler.toml — بعد از `wrangler d1 list` جایگزین شود.
-- فرانت استاتیک: `public/index.html` باید در R2 با کلید `__panel__/index.html` بارگذاری شود، یا با Pages/Workers Assets سرو شود (در v0.2 به Workers Static Assets منتقل می‌شود).
+- فرانت استاتیک: `public/index.html` با Workers Static Assets (بخش `[assets]` در wrangler.toml) سرو می‌شود — بدون R2.
 - فشرده‌سازی واقعی ویدیو/صوت: `scripts/transcode.sh` (ffmpeg) — روی Worker انجام نمی‌شود.
 - فروش/ثبت‌نام عمومی/پرداخت: در v1 نیست؛ معماری (user_id در همه جدول‌ها) آماده است.

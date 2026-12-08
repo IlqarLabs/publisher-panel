@@ -23,8 +23,10 @@
 //    real audio/video bitrate transcode. Options, in order:
 //    a) `npm run transcode` — a local/CI ffmpeg job (scripts/transcode.sh,
 //       recipe below) that the owner runs, or a small always-on VPS/Render
-//       service that the Worker calls with the R2 key and gets back a
-//       compressed variant. The Worker stores both variants in R2.
+//       service that the Worker calls with the file bytes and gets back a
+//       compressed variant. There is NO R2 in this version (R2 needs a
+//       payment card on file, which the owner has none of) — nothing is
+//       stored; files stream through the Worker and are forwarded at once.
 //    b) Cloudflare Stream (paid) for video — out of scope for the free tier.
 //  - Telegram Bot API cannot DOWNLOAD files > 20 MB at all, and a file
 //    near that cap can hit the 60 s download timeout. That is why oversize
@@ -43,7 +45,7 @@
 //         album_artist=… -attach cover.jpg -metadata:s:t mimetype=image/jpeg out.mp3
 
 export const DEFAULT_TARGET_MB = 19;
-export const MAX_UPLOAD_MB = 50; // panel upload cap
+export const MAX_UPLOAD_MB = 50; // panel upload cap (streamed through the Worker, never stored; Workers free memory is 128 MB, so files near the cap may fail — ≤20 MB is the safe zone, and Telegram-sourced files are ≤20 MB by Bot API anyway)
 export const TELEGRAM_DOWNLOAD_LIMIT_MB = 20; // Bot API hard limit
 
 export interface AudioMeta { title?: string; artist?: string; album?: string; duration?: number; hasCover?: boolean }

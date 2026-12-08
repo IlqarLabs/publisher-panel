@@ -1,7 +1,10 @@
 // Publisher Panel — Cloudflare Worker entry point.
 // Single-owner v1 (no billing, no multi-user signup yet). Per-user shaped:
 // every query is scoped by user_id; adding signup later = inserting users.
-// Env bindings: DB (D1), FILES (R2). Secrets: SESSION_SECRET, TOKEN_KEY.
+// Env bindings: DB (D1), ASSETS (Static Assets: public/index.html).
+// NO R2: R2 cannot be enabled without a payment card on file and the user
+// has none — files are streamed through the Worker and forwarded
+// immediately, never stored (see README.md). Secrets: SESSION_SECRET, TOKEN_KEY.
 // Cron: scheduled() runs the smart-publish poll once a minute (see smart.ts).
 
 import { decryptToken, encryptToken, hashPassword, importTokenKey, newSalt, signSession, verifySession } from "./lib/crypto";
@@ -12,7 +15,7 @@ import { sendToPlatform, testConnection, type MediaKind, type Platform, type Sen
 
 export interface Env {
   DB: D1Database;
-  FILES: R2Bucket;
+  ASSETS: Fetcher;
   SESSION_SECRET: string;
   TOKEN_KEY: string;
   ADMIN_EMAIL?: string;
@@ -119,11 +122,13 @@ export default {
     const url = new URL(req.url);
     const path = url.pathname;
 
-    // --- Static frontend ---
+    // --- Static frontend (Workers Static Assets: public/index.html) ---
     if (path === "/" || path === "/index.html") {
-      const asset = await env.FILES.get("__panel__/index.html").catch(() => null);
-      if (asset) return new Response(await asset.arrayBuffer(), { headers: { "content-type": "text/html; charset=utf-8" } });
-      return new Response("پنل هنوز فرانت‌اش بارگذاری نشده — فایل public/index.html را با `npm run deploy:static` یا از داشبورد R2 بارگذاری کنید.", { headers: { "content-type": "text/plain; charset=utf-8" } });
+      if (env.ASSETS) {
+        const asset = await env.ASSETS.fetch(new Request(`${url.origin}/index.html`, req)).catch(() => null);
+        if (asset && asset.status === 200) return asset;
+      }
+      return new Response("پنل هنوز فرانت‌اش بارگذاری نشده.", { headers: { "content-type": "text/plain; charset=utf-8" } });
     }
 
     // --- Auth: single-owner v1. First login creates the owner account from ADMIN_EMAIL + password (set once via /api/setup). ---
@@ -172,31 +177,46 @@ export default {
       return json(await testConnection(platform, token, env.EITAAYAR_API_URL));
     }
 
-    // --- Upload (multipart, up to 50 MB) → R2 ---
+    // --- Upload: REMOVED in the no-R2 version. Files are sent together with
+    // the publish request (multipart /api/publish) and streamed straight
+    // through the Worker — nothing is stored anywhere. ---
     if (path === "/api/upload" && req.method === "POST") {
-      const form = await req.formData();
-      const f = form.get("file") as File | null;
-      if (!f) return json({ ok: false, error: "فایل نیست" }, 400);
-      if (f.size > MAX_UPLOAD_MB * 1024 * 1024) return json({ ok: false, error: `حجم فایل از ${MAX_UPLOAD_MB} مگابایت بیشتر است` }, 400);
-      const key = `uploads/${userId}/${uid()}-${f.name}`;
-      await env.FILES.put(key, await f.arrayBuffer(), { httpMetadata: { contentType: f.type || "application/octet-stream" } });
-      return json({ ok: true, key, name: f.name, size: f.size, mime: f.type });
+      return json({ ok: false, error: "بارگذاری جداگانه حذف شده است — فایل را همراه با انتشار بفرستید (multipart /api/publish)؛ فایل ذخیره نمی‌شود و مستقیم فوروارد می‌شود." }, 410);
     }
 
     // --- Publish from the panel ---
+    // Accepts multipart/form-data (text + kind + file) — file is read into
+    // memory, delivered to all channels immediately, and never stored — or
+    // JSON {text, kind} for text-only posts.
     if (path === "/api/publish" && req.method === "POST") {
-      const { text, kind, file_key, file_name, targets } = await req.json() as any;
-      const postId = uid();
-      await env.DB.prepare("INSERT INTO posts (id, user_id, source, text, kind, file_key, file_name, status, created_at) VALUES (?,?,?,?,?,?,?, 'published', ?)")
-        .bind(postId, userId, "panel", text ?? "", kind ?? "text", file_key ?? null, file_name ?? null, Date.now()).run();
+      const contentType = req.headers.get("content-type") ?? "";
+      let text = "";
+      let kind = "text";
+      let fileName: string | null = null;
       const files: { kind: string; bytes: Uint8Array; name: string; mime: string }[] = [];
-      if (file_key) {
-        const obj = await env.FILES.get(file_key);
-        if (obj) files.push({ kind: kind ?? "document", bytes: new Uint8Array(await obj.arrayBuffer()), name: file_name ?? "file", mime: obj.httpMetadata?.contentType ?? "application/octet-stream" });
+      if (contentType.includes("multipart/form-data")) {
+        const form = await req.formData();
+        text = String(form.get("text") ?? "");
+        const f = form.get("file") as File | null;
+        if (f && f.size > 0) {
+          if (f.size > MAX_UPLOAD_MB * 1024 * 1024) return json({ ok: false, error: `حجم فایل از ${MAX_UPLOAD_MB} مگابایت بیشتر است` }, 400);
+          kind = String(form.get("kind") ?? "") || (f.type.startsWith("image/") ? "photo" : f.type.startsWith("audio/") ? "audio" : f.type.startsWith("video/") ? "video" : "document");
+          fileName = f.name;
+          files.push({ kind, bytes: new Uint8Array(await f.arrayBuffer()), name: f.name, mime: f.type || "application/octet-stream" });
+        } else {
+          kind = String(form.get("kind") ?? "text") || "text";
+        }
+      } else {
+        const body = await req.json() as any;
+        if (body.file_key) return json({ ok: false, error: "فایل ذخیره‌شده پشتیبانی نمی‌شود — فایل را همراه با انتشار بفرستید (multipart)." }, 400);
+        text = body.text ?? "";
+        kind = body.kind ?? "text";
+        fileName = body.file_name ?? null;
       }
-      // Deliver only to requested targets: temporarily disable others by filtering in deliver() via settings is out of scope —
-      // v1 delivers to all enabled channels; `targets` is stored for the SaaS version.
-      await deliver(env, userId, { id: postId, text: text ?? "", kind: kind ?? "text", file_name }, files);
+      const postId = uid();
+      await env.DB.prepare("INSERT INTO posts (id, user_id, source, text, kind, file_name, status, created_at) VALUES (?,?,?,?,?,?, 'published', ?)")
+        .bind(postId, userId, "panel", text, kind, fileName, Date.now()).run();
+      await deliver(env, userId, { id: postId, text, kind, file_name: fileName }, files);
       return json({ ok: true, post_id: postId });
     }
 

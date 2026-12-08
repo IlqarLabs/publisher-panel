@@ -1,7 +1,12 @@
 # Publisher Panel — Ilqar Labs
-# Cloudflare Workers + D1 + R2 + Cron Triggers. Free tier only.
-# Deploy: `npx wrangler login` (or CLOUDFLARE_API_TOKEN) then `npm run deploy`.
-# See DEPLOY.md. NEVER put real bot tokens in this file or in git.
+# Cloudflare Workers + D1 + Cron Triggers. Free tier only. NO R2:
+# R2 cannot be enabled on this account without a payment card on file
+# (Cloudflare requires a card even for the $0 free tier), and the user has
+# no card to add — so this version has NO persistent file storage at all.
+# Files are streamed through the Worker and forwarded immediately, never
+# stored. See README.md "بدون R2" for the honest limits.
+# Deploy: `CLOUDFLARE_API_TOKEN=... npm run deploy`. See DEPLOY.md.
+# NEVER put real bot tokens in this file or in git.
 
 name = "publisher-panel"
 main = "src/index.ts"
@@ -19,13 +24,14 @@ compatibility_flags = ["nodejs_compat"]
 [[d1_databases]]
 binding = "DB"
 database_name = "ilqar"
-database_id = "REPLACE_WITH_D1_ID_FROM_WRANGLER_D1_LIST"
+database_id = "d67a2996-1bd0-4dfd-b7f8-6b3f40e66058"
 
-# --- R2 (file storage: uploads up to 50 MB, compressed variants) ---
-[[r2_buckets]]
-binding = "FILES"
-bucket_name = "publisher-panel-files"
-# Create once: npx wrangler r2 bucket create publisher-panel-files
+# --- Static frontend (Workers Static Assets — replaces the old R2 hosting) ---
+# public/index.html is served as the panel at /. No R2 bucket is needed.
+[assets]
+binding = "ASSETS"
+directory = "./public"
+run_worker_first = false
 
 # --- Cron: smart publishing poll ---
 # Workers Cron minimum interval is 1 minute (NOT 15 seconds — the Muse panel

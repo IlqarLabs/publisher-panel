@@ -45,7 +45,7 @@
       <button onclick="publish()">🚀 انتشار همزمان در ۴ کانال</button>
       <button class="ghost" onclick="loadPosts()">🔄 تازه‌سازی تاریخچه</button>
     </div>
-    <p class="muted">فایل‌های بزرگ برای بله/روبیکا/ایتا کم‌حجم می‌شوند؛ کاور، نام اثر و نام هنرمند حفظ می‌شود. نسخه اصلی به تلگرام می‌رود.</p>
+    <p class="muted">فایل همراه با انتشار مستقیم فوروارد می‌شود و جایی ذخیره نمی‌شود (بدون R2). فایل‌های بزرگ برای بله/روبیکا/ایتا کم‌حجم می‌شوند؛ کاور، نام اثر و نام هنرمند حفظ می‌شود. نسخه اصلی به تلگرام می‌رود.</p>
   </div>
 
   <div class="card">
@@ -57,7 +57,7 @@
   <div class="card">
     <h2>🤖 انتشار هوشمند (تلگرام → بقیه)</h2>
     <p id="smartStatus" class="muted">در حال بررسی…</p>
-    <p class="muted">بررسی هر ۱ دقیقه (حداقل کرون Cloudflare). دکمه لینک زیر پیام تلگرام اول ساخته می‌شود، بعد فایل فوروارد می‌شود. فایل بالای ۲۰ مگابایت را ربات تلگرام تحویل نمی‌دهد — چنین پستی «فایل ناقص» ثبت می‌شود و با دکمه «افزودن فایل» کامل می‌شود، نه اینکه فقط کپشن برود.</p>
+    <p class="muted">بررسی هر ۱ دقیقه (حداقل کرون Cloudflare). دکمه لینک زیر پیام تلگرام اول ساخته می‌شود، بعد فایل فوروارد می‌شود. فایل بالای ۲۰ مگابایت را ربات تلگرام تحویل نمی‌دهد — چنین پستی «فایل ناقص» ثبت می‌شود و کامل کردنش یعنی اصل فایل را یک بار از همین پنل همراه با انتشار بفرستید، نه اینکه فقط کپشن برود.</p>
   </div>
 
   <div class="card">
@@ -90,21 +90,23 @@ async function loadPosts() {
   const el = document.getElementById("posts");
   el.innerHTML = (r.posts||[]).map(p => `<div class="post"><div>${(p.text||"").slice(0,200)}</div><div class="muted">${p.file_name||""} ${p.missing_files && p.missing_files!=="[]" ? "⚠️ فایل ناقص" : ""}</div><div>${(p.deliveries||[]).map(d=>`<span class="badge ${d.status}">${d.platform}: ${d.status==="sent"?"رسید":"ناموفق"}</span>`).join(" ")}</div></div>`).join("") || '<p class="muted">پستی نیست.</p>';
 }
-let uploaded = null;
-document.getElementById("file").addEventListener("change", async (e) => {
-  const f = e.target.files[0]; if (!f) return;
-  document.getElementById("fileInfo").textContent = "در حال بارگذاری…";
-  const fd = new FormData(); fd.append("file", f);
-  const r = await fetch("/api/upload", { method:"POST", body: fd });
-  const j = await r.json();
-  if (j.ok) { uploaded = j; document.getElementById("fileInfo").textContent = `✅ ${j.name} — ${(j.size/1048576).toFixed(1)} مگابایت`; }
-  else document.getElementById("fileInfo").textContent = "❌ " + (j.error||"خطا");
+let selectedFile = null;
+document.getElementById("file").addEventListener("change", (e) => {
+  const f = e.target.files[0]; if (!f) { selectedFile = null; return; }
+  selectedFile = f;
+  document.getElementById("fileInfo").textContent = `📎 ${f.name} — ${(f.size/1048576).toFixed(1)} مگابایت (همراه با انتشار فرستاده می‌شود، ذخیره نمی‌شود)`;
 });
 async function publish() {
-  const kind = uploaded ? (uploaded.mime.startsWith("image/") ? "photo" : uploaded.mime.startsWith("audio/") ? "audio" : uploaded.mime.startsWith("video/") ? "video" : "document") : "text";
-  const r = await api("/api/publish", { method:"POST", body: JSON.stringify({ text: document.getElementById("text").value, kind, file_key: uploaded?.key, file_name: uploaded?.name }) });
-  alert(r.ok ? "منتشر شد ✅" : ("❌ " + (r.error||"خطا")));
-  uploaded = null; loadPosts();
+  const fd = new FormData();
+  fd.append("text", document.getElementById("text").value);
+  if (selectedFile) {
+    fd.append("file", selectedFile);
+    fd.append("kind", selectedFile.type.startsWith("image/") ? "photo" : selectedFile.type.startsWith("audio/") ? "audio" : selectedFile.type.startsWith("video/") ? "video" : "document");
+  }
+  const r = await fetch("/api/publish", { method:"POST", body: fd });
+  const j = await r.json();
+  alert(j.ok ? "منتشر شد ✅" : ("❌ " + (j.error||"خطا")));
+  selectedFile = null; document.getElementById("file").value = ""; document.getElementById("fileInfo").textContent = ""; loadPosts();
 }
 loadChannels(); loadPosts(); loadSmart();
 </script>
