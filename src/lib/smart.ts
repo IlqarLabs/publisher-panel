@@ -9,6 +9,13 @@
 //    telegram_message_id values are remembered and never re-forwarded,
 //    telegram_offset is monotonic and never rewinds, items are processed
 //    strictly in Telegram order, albums are grouped into ONE post.
+//  - Albums: items sharing a media_group_id are buffered in a persistent
+//    pending queue (smart_state.pending_queue) until the album is complete
+//    — no new item for that group in a whole poll, or 10 items, or 10 min
+//    old — then forwarded as ONE grouped post: Telegram + Bale via real
+//    sendMediaGroup (response verified, split singles deleted + re-sent),
+//    Rubika + Eitaa sequentially with the caption only on the first file.
+//    Singles after an incomplete album wait behind it, so order is kept.
 //  - The Telegram link-button edit (watch buttons / link-finder) runs FIRST,
 //    before any download, so the link under the Telegram post appears fast
 //    even when a file download is slow. (Cron is 1 min on Workers — see
@@ -71,6 +78,32 @@ export function mediaOf(post: NonNullable<TelegramUpdate["channel_post"]>):
   if (post.video_note) return { kind: "video", fileId: post.video_note.file_id, size: post.video_note.file_size };
   if (post.document) return { kind: "document", fileId: post.document.file_id, fileName: post.document.file_name, size: post.document.file_size };
   return null;
+}
+
+/** One normalised channel_post, as stored in the pending queue while an
+ *  album is still arriving. Only the fields the forward needs are kept. */
+export interface NormalizedPost {
+  messageId: number;
+  updateId: number;
+  text: string; // caption ?? text
+  media: { kind: "photo" | "audio" | "video" | "document"; fileId: string; fileName?: string; size?: number; title?: string; performer?: string } | null;
+  groupId?: string;
+  replyMarkup?: { inline_keyboard?: { text: string; url: string }[][] };
+}
+
+export type PendingEntry =
+  | { type: "single"; post: NormalizedPost }
+  | { type: "group"; groupId: string; items: NormalizedPost[]; createdAt: number; lastSeenAt: number };
+
+export function normalizeChannelPost(post: NonNullable<TelegramUpdate["channel_post"]>, updateId: number): NormalizedPost {
+  return {
+    messageId: post.message_id,
+    updateId,
+    text: post.caption ?? post.text ?? "",
+    media: mediaOf(post),
+    groupId: post.media_group_id,
+    replyMarkup: post.reply_markup,
+  };
 }
 
 /** Download a Telegram file via getFile + file path. Returns null on ANY failure. */

@@ -169,6 +169,87 @@ export async function eitaaSend(apiUrl: string, token: string, channelId: string
   return { ok: false, error: "ارسال به ایتا ناموفق بود", retryable: true };
 }
 
+export interface MediaGroupFile { kind: "photo" | "video"; bytes: Uint8Array; name: string; mime: string }
+export interface MediaGroupInput {
+  text: string; // caption (already footer-deduped); only the first item carries it
+  files: { kind: string; bytes: Uint8Array; name: string; mime: string }[];
+  buttons?: { text: string; url: string }[]; // Telegram + Bale only
+}
+
+async function deleteTelegramMessage(base: string, token: string, chatId: string, messageId: number): Promise<void> {
+  try {
+    await fetchJson(`${base}/bot${token}/deleteMessage`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId }),
+    }, 15_000);
+  } catch { /* best effort — the singles are already the failure mode */ }
+}
+
+/** Real sendMediaGroup (Telegram + Bale). Verifies the response is ONE
+ *  group: result must be an array with exactly one message per item and a
+ *  single shared media_group_id. If the platform instead returns split
+ *  singles (different media_group_id per message, or a short array), the
+ *  singles are deleted and the group is sent once more; a second split
+ *  is reported as a failure instead of leaving singles behind. */
+async function telegramStyleSendMediaGroup(base: string, token: string, chatId: string, input: MediaGroupInput): Promise<SendResult> {
+  const files = input.files.filter((f) => f.kind === "photo" || f.kind === "video") as MediaGroupFile[];
+  if (files.length !== input.files.length) return { ok: false, error: "آلبوم فقط عکس و ویدیو را گروهی می‌فرستد", retryable: false };
+  const caption = input.text.length > 1024 ? input.text.slice(0, 1024) : input.text;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const form = new FormData();
+      form.append("chat_id", chatId);
+      form.append("media", JSON.stringify(files.map((f, i) => ({
+        type: f.kind, media: `attach://f${i}`, ...(i === 0 && caption ? { caption } : {}),
+      }))));
+      if (input.buttons?.length) {
+        form.append("reply_markup", JSON.stringify({ inline_keyboard: input.buttons.map((b) => [{ text: b.text, url: b.url }]) }));
+      }
+      files.forEach((f, i) => form.append(`f${i}`, new Blob([f.bytes], { type: f.mime }), f.name));
+      const { status, json } = await fetchJson(`${base}/bot${token}/sendMediaGroup`, { method: "POST", body: form }, 60_000);
+      if (!json?.ok || !Array.isArray(json.result)) {
+        if (status >= 500 || status === 429) { await sleep(1000 * (attempt + 1)); continue; }
+        return { ok: false, error: json?.description ?? `خطای ${status}`, retryable: false };
+      }
+      const msgs: any[] = json.result;
+      const groupIds = new Set(msgs.map((m) => m.media_group_id).filter(Boolean));
+      const split = msgs.length !== files.length || groupIds.size > 1;
+      if (!split) return { ok: true, externalId: String(msgs[0]?.message_id ?? "") };
+      // Split singles: delete them, then re-send grouped once.
+      for (const m of msgs) if (m.message_id) await deleteTelegramMessage(base, token, chatId, Number(m.message_id));
+      if (attempt === 0) continue;
+      return { ok: false, error: "پلتفرم آلبوم را تکی فرستاد؛ گروهی ارسال نشد", retryable: true };
+    } catch {
+      if (attempt === 0) { await sleep(1000); continue; }
+      return { ok: false, error: "ارتباط با سرور پیام‌رسان برقرار نشد یا مهلتش تمام شد؛ دوباره تلاش کنید.", retryable: true };
+    }
+  }
+  return { ok: false, error: "ارسال آلبوم ناموفق بود", retryable: true };
+}
+
+/** Send an album to one platform. Telegram + Bale: real sendMediaGroup
+ *  (verified, see above). Rubika + Eitaa have no album method: consecutive
+ *  files, caption only on the first, no extra message between them. */
+export async function sendMediaGroup(platform: Platform, creds: { token: string; chatId: string; eitaaApiUrl?: string }, input: MediaGroupInput): Promise<SendResult> {
+  if ((platform === "telegram" || platform === "bale") && input.files.every((f) => f.kind === "photo" || f.kind === "video")) {
+    const base = platform === "telegram" ? "https://api.telegram.org" : "https://tapi.bale.ai";
+    return telegramStyleSendMediaGroup(base, creds.token, creds.chatId, input);
+  }
+  // Rubika / Eitaa (no album method), and mixed-kind groups: sequential,
+  // caption only on the first file, no extra message between files.
+  let firstId: string | undefined;
+  for (let i = 0; i < input.files.length; i++) {
+    const f = input.files[i];
+    const res = await sendToPlatform(platform, creds, {
+      text: i === 0 ? input.text : "", kind: f.kind as MediaKind,
+      file: { bytes: f.bytes, name: f.name, mime: f.mime },
+    });
+    if (!res.ok) return { ok: false, error: res.error, retryable: res.retryable };
+    if (i === 0) firstId = res.externalId;
+  }
+  return { ok: true, externalId: firstId };
+}
+
 export async function sendToPlatform(platform: Platform, creds: { token: string; chatId: string; eitaaApiUrl?: string }, input: SendInput): Promise<SendResult> {
   switch (platform) {
     case "telegram": return telegramStyleSend("https://api.telegram.org", creds.token, creds.chatId, input);

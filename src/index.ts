@@ -13,8 +13,8 @@
 import { decryptToken, encryptToken, hashPassword, importTokenKey, newSalt, signSession, verifySession } from "./lib/crypto";
 import { buildPlatformText, type WatchButton } from "./lib/buttons";
 import { canonicalAudioName, compressionPlan, eitaaAudioName, parseId3, DEFAULT_TARGET_MB, MAX_UPLOAD_MB } from "./lib/media";
-import { downloadTelegramFile, downloadTimeoutMs, isOversizeForTelegramDownload, mediaOf, type TelegramUpdate } from "./lib/smart";
-import { sendToPlatform, testConnection, type MediaKind, type Platform, type SendInput } from "./lib/platforms";
+import { downloadTelegramFile, downloadTimeoutMs, isOversizeForTelegramDownload, normalizeChannelPost, type NormalizedPost, type PendingEntry, type TelegramUpdate } from "./lib/smart";
+import { sendMediaGroup, sendToPlatform, testConnection, type MediaKind, type Platform, type SendInput } from "./lib/platforms";
 
 export interface Env {
   DB: D1Database;
@@ -83,8 +83,64 @@ function footerFor(channels: any[], platform: Platform): { link: string; handle:
   return { link: c?.channel_link || defaults[platform], handle: (c?.address ?? "").replace(/^@/, "") };
 }
 
+/** Deliver one album (multiple files, one caption) to all enabled targets
+ *  as ONE grouped post; records one delivery row per platform. Telegram +
+ *  Bale get a real sendMediaGroup (verified); Rubika + Eitaa get consecutive
+ *  files with the caption only on the first. Chunks of 10 (Telegram's max).
+ *  Never caption-only: if a platform's send fails, it is recorded failed. */
+async function deliverAlbum(env: Env, userId: string, post: any, files: { kind: string; bytes: Uint8Array; name: string; mime: string }[]): Promise<void> {
+  const channels = await getChannels(env, userId);
+  const settings = await getSettings(env, userId);
+  const targetMb = Number(settings.compress_target_mb ?? DEFAULT_TARGET_MB);
+  const chunks: typeof files[] = [];
+  for (let i = 0; i < files.length; i += 10) chunks.push(files.slice(i, i + 10));
+  for (const platform of PLATFORMS) {
+    const ch = channels.find((c: any) => c.platform === platform && c.enabled);
+    if (!ch) continue;
+    const token = await getToken(env, userId, platform);
+    if (!token) {
+      await env.DB.prepare("INSERT OR REPLACE INTO deliveries (id, post_id, platform, status, error, attempts, updated_at) VALUES (?,?,?,?,?,?,?)")
+        .bind(uid(), post.id, platform, "failed", "توکن وارد نشده است", 0, Date.now()).run();
+      continue;
+    }
+    // Oversize files for Iranian platforms need the ffmpeg step — never send a partial album as "sent".
+    const needsTranscode = platform !== "telegram" && files.some((f) => compressionPlan(f.kind as MediaKind, f.bytes.length, targetMb).action === "transcode_needed");
+    if (needsTranscode) {
+      await env.DB.prepare("INSERT OR REPLACE INTO deliveries (id, post_id, platform, status, error, attempts, updated_at) VALUES (?,?,?,?,?,?,?)")
+        .bind(uid(), post.id, platform, "failed", "یکی از فایل‌های آلبوم بزرگ است و نیاز به فشرده‌سازی دارد — از مرحلهٔ ffmpeg استفاده کنید.", 0, Date.now()).run();
+      continue;
+    }
+    const footer = footerFor(channels, platform);
+    const linkFinder = String(ch.link_finder_url || settings[`${platform}_link_finder_url`] || "");
+    const { text, buttons } = buildPlatformText({
+      platform, text: post.text, footerLink: footer.link, footerHandle: footer.handle,
+      linkFinderUrl: linkFinder,
+    });
+    const caption = text.length > 1024 ? text.slice(0, 1024) : text;
+    const followUp = text.length > 1024 ? text.slice(1024) : null;
+    let ok = true; let error: string | undefined; let externalId: string | undefined;
+    for (let ci = 0; ci < chunks.length; ci++) {
+      const chunk = chunks[ci];
+      const res = await sendMediaGroup(platform, { token, chatId: String(ch.address), eitaaApiUrl: env.EITAAYAR_API_URL }, {
+        text: ci === 0 ? caption : "", files: chunk,
+        buttons: ci === 0 && (platform === "telegram" || platform === "bale") ? buttons : undefined,
+      });
+      if (!res.ok) { ok = false; error = res.error; break; }
+      if (ci === 0) externalId = res.externalId;
+    }
+    // Long caption remainder, as its own message after the whole album.
+    if (ok && followUp) {
+      const r = await sendToPlatform(platform, { token, chatId: String(ch.address), eitaaApiUrl: env.EITAAYAR_API_URL }, { text: followUp, kind: "text" });
+      if (!r.ok) { ok = false; error = r.error; }
+    }
+    await env.DB.prepare("INSERT OR REPLACE INTO deliveries (id, post_id, platform, status, external_id, error, attempts, updated_at) VALUES (?,?,?,?,?,?,?,?)")
+      .bind(uid(), post.id, platform, ok ? "sent" : "failed", externalId ?? null, error ?? null, 1, Date.now()).run();
+  }
+}
+
 /** Deliver one post to all enabled targets; records a delivery row per platform. */
 async function deliver(env: Env, userId: string, post: any, files: { kind: string; bytes: Uint8Array; name: string; mime: string }[]): Promise<void> {
+  if (files.length > 1) { await deliverAlbum(env, userId, post, files); return; }
   const channels = await getChannels(env, userId);
   const settings = await getSettings(env, userId);
   const targetMb = Number(settings.compress_target_mb ?? DEFAULT_TARGET_MB);
@@ -332,18 +388,23 @@ export default {
         const updates: TelegramUpdate[] = data?.result ?? [];
         let maxOffset = state.telegram_offset;
         let count = 0;
-        for (const upd of updates) {
-          maxOffset = Math.max(maxOffset, upd.update_id);
-          const post = upd.channel_post;
-          if (!post || forwarded.includes(post.message_id)) continue;
-          // Group albums by media_group_id: handled by processing in order and
-          // skipping later items of the same group (first item carries the caption).
-          const media = mediaOf(post);
-          const text = post.caption ?? post.text ?? "";
+        const pollStart = Date.now();
+        // --- Pending queue: albums split across polls are buffered here
+        // (smart_state.pending_queue) until complete; singles after an
+        // incomplete album wait behind it, so Telegram order is kept. ---
+        let queue: PendingEntry[] = [];
+        try { queue = JSON.parse(state.pending_queue ?? "[]") as PendingEntry[]; } catch { queue = []; }
+        const groupsSeenThisPoll = new Set<string>();
+        const forwardedSet = new Set<number>(forwarded);
+
+        // Forward one single post (text or one file) — the pre-album behaviour.
+        const forwardSingle = async (norm: NormalizedPost): Promise<void> => {
+          const media = norm.media;
+          const text = norm.text;
           const postId = uid();
           const missing: { name: string; size?: number; reason: string }[] = [];
           let fileBytes: Uint8Array | null = null;
-          let fileName = media?.fileName ?? `file_${post.message_id}`;
+          const fileName = media?.fileName ?? `file_${norm.messageId}`;
           if (media) {
             if (isOversizeForTelegramDownload(media.size)) {
               missing.push({ name: fileName, size: media.size, reason: "فایل بزرگ‌تر از ۲۰ مگابایت است و ربات تلگرام آن را تحویل نمی‌دهد" });
@@ -353,7 +414,7 @@ export default {
             }
           }
           await env.DB.prepare("INSERT INTO posts (id, user_id, source, telegram_message_id, text, kind, file_name, status, missing_files, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
-            .bind(postId, userId, "telegram", post.message_id, text, media?.kind ?? "text", fileName, "published", JSON.stringify(missing), Date.now()).run();
+            .bind(postId, userId, "telegram", norm.messageId, text, media?.kind ?? "text", fileName, "published", JSON.stringify(missing), Date.now()).run();
           if (fileBytes && media) {
             await deliver(env, userId, { id: postId, text, kind: media.kind, file_name: fileName },
               [{ kind: media.kind, bytes: fileBytes, name: fileName, mime: "application/octet-stream" }]);
@@ -366,11 +427,92 @@ export default {
           } else {
             await deliver(env, userId, { id: postId, text, kind: "text", file_name: null }, []);
           }
-          forwarded.push(post.message_id);
+          forwarded.push(norm.messageId);
+          forwardedSet.add(norm.messageId);
           count++;
+        };
+
+        // Forward one complete album as ONE grouped post.
+        const forwardAlbum = async (group: Extract<PendingEntry, { type: "group" }>): Promise<void> => {
+          const items = group.items;
+          const caption = items.map((i) => i.text).find((t) => t) ?? "";
+          const postId = uid();
+          const missing: { name: string; size?: number; reason: string }[] = [];
+          const downloaded: { kind: string; bytes: Uint8Array; name: string; mime: string }[] = [];
+          for (const item of items) {
+            const media = item.media;
+            if (!media) continue;
+            const fileName = media.fileName ?? (media.kind === "photo" ? `photo_${item.messageId}.jpg` : media.kind === "video" ? `video_${item.messageId}.mp4` : `file_${item.messageId}`);
+            if (isOversizeForTelegramDownload(media.size)) {
+              missing.push({ name: fileName, size: media.size, reason: "فایل بزرگ‌تر از ۲۰ مگابایت است و ربات تلگرام آن را تحویل نمی‌دهد" });
+              continue;
+            }
+            const bytes = await downloadTelegramFile(token, media.fileId, downloadTimeoutMs(media.size));
+            if (!bytes) { missing.push({ name: fileName, size: media.size, reason: "دانلود از تلگرام ناموفق بود" }); continue; }
+            downloaded.push({ kind: media.kind, bytes, name: fileName, mime: "application/octet-stream" });
+          }
+          const firstName = downloaded[0]?.name ?? `album_${items[0]?.messageId ?? 0}`;
+          await env.DB.prepare("INSERT INTO posts (id, user_id, source, telegram_message_id, text, kind, file_name, status, missing_files, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+            .bind(postId, userId, "telegram", items[0]?.messageId ?? null, caption, "album", firstName, "published", JSON.stringify(missing), Date.now()).run();
+          if (downloaded.length === 0) {
+            // Nothing downloadable: deliveries FAILED — never caption-only.
+            for (const p of ["bale", "rubika", "eitaa"]) {
+              await env.DB.prepare("INSERT INTO deliveries (id, post_id, platform, status, error, attempts, updated_at) VALUES (?,?,?,?,?,?,?)")
+                .bind(uid(), postId, p, "failed", missing[0]?.reason ?? "فایل ناقص", 0, Date.now()).run();
+            }
+          } else {
+            await deliver(env, userId, { id: postId, text: caption, kind: "album", file_name: firstName }, downloaded);
+          }
+          for (const item of items) { forwarded.push(item.messageId); forwardedSet.add(item.messageId); }
+          count++;
+        };
+
+        // Ingest this poll's updates into the queue, in Telegram order.
+        for (const upd of updates) {
+          maxOffset = Math.max(maxOffset, upd.update_id);
+          const post = upd.channel_post;
+          if (!post || forwardedSet.has(post.message_id)) continue;
+          const norm = normalizeChannelPost(post, upd.update_id);
+          if (norm.groupId) {
+            groupsSeenThisPoll.add(norm.groupId);
+            const existing = queue.find((e): e is Extract<PendingEntry, { type: "group" }> => e.type === "group" && e.groupId === norm.groupId);
+            if (existing) {
+              if (!existing.items.some((i) => i.messageId === norm.messageId)) existing.items.push(norm);
+              existing.items.sort((a, b) => a.messageId - b.messageId);
+              existing.lastSeenAt = Date.now();
+            } else {
+              queue.push({ type: "group", groupId: norm.groupId, items: [norm], createdAt: Date.now(), lastSeenAt: Date.now() });
+            }
+          } else if (!queue.some((e) => e.type === "single" && e.post.messageId === norm.messageId)) {
+            queue.push({ type: "single", post: norm });
+          }
         }
-        await env.DB.prepare("UPDATE smart_state SET telegram_offset=?, forwarded_ids=?, last_run_at=?, last_note=?, poll_lock_until=0 WHERE user_id = ?")
-          .bind(maxOffset, JSON.stringify(forwarded.slice(-500)), Date.now(), count ? `${count} پست تازه فوروارد شد` : "پست تازه‌ای در کانال تلگرام نیست.", userId).run();
+
+        // Process the queue in order; stop at the first incomplete album
+        // (everything behind it waits for the next poll, order preserved).
+        const remaining: PendingEntry[] = [];
+        let blocked = false;
+        for (const entry of queue) {
+          if (blocked) { remaining.push(entry); continue; }
+          try {
+            if (entry.type === "single") {
+              await forwardSingle(entry.post);
+            } else {
+              const complete = entry.items.length >= 10
+                || (Date.now() - entry.createdAt > 10 * 60 * 1000)
+                || (entry.createdAt < pollStart && !groupsSeenThisPoll.has(entry.groupId));
+              if (!complete) { blocked = true; remaining.push(entry); continue; }
+              await forwardAlbum(entry);
+            }
+          } catch (e) {
+            // One bad entry must not stall the whole poll: record it and move on.
+            await env.DB.prepare("UPDATE smart_state SET last_note=? WHERE user_id = ?")
+              .bind("خطا در فوروارد یک پست: " + String(e), userId).run();
+            remaining.push(entry);
+          }
+        }
+        await env.DB.prepare("UPDATE smart_state SET telegram_offset=?, forwarded_ids=?, pending_queue=?, last_run_at=?, last_note=?, poll_lock_until=0 WHERE user_id = ?")
+          .bind(maxOffset, JSON.stringify(forwarded.slice(-500)), JSON.stringify(remaining), Date.now(), count ? `${count} پست تازه فوروارد شد` : (remaining.length ? "آلبوم در حال کامل شدن است — در بررسی بعد فوروارد می‌شود." : "پست تازه‌ای در کانال تلگرام نیست."), userId).run();
       } catch (e) {
         await env.DB.prepare("UPDATE smart_state SET last_note=?, poll_lock_until=0 WHERE user_id = ?").bind("خطا در بررسی: " + String(e), userId).run();
       }
