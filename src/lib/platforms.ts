@@ -226,6 +226,73 @@ export interface MediaGroupInput {
   buttons?: { text: string; url: string }[]; // Telegram + Bale only
 }
 
+/**
+ * Button pre-pass (old panel, 2026-12-07): edit the SOURCE Telegram
+ * message's inline keyboard with the watch buttons / link-finder BEFORE any
+ * file download, so the link under the Telegram post appears fast. Retried
+ * once on failure; the real error is returned (never swallowed) and the
+ * caller records it — a failed edit never blocks the forward itself.
+ */
+export async function editTelegramButtons(base: string, token: string, chatId: string, messageId: number, buttons: { text: string; url: string }[]): Promise<{ ok: boolean; error?: string }> {
+  if (!buttons.length) return { ok: true };
+  const body = JSON.stringify({ chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: buttons.map((b) => [{ text: b.text, url: b.url }]) } });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const { json } = await fetchJson(`${base}/bot${token}/editMessageReplyMarkup`, { method: "POST", headers: { "content-type": "application/json" }, body }, 20_000);
+      if (json?.ok) return { ok: true };
+      const err = json?.description ? `تلگرام: ${json.description}` : "ویرایش دکمه‌های تلگرام ناموفق بود";
+      if (attempt === 1) return { ok: false, error: err };
+    } catch {
+      if (attempt === 1) return { ok: false, error: "ارتباط با تلگرام برقرار نشد (ویرایش دکمه‌ها)" };
+    }
+    await sleep(1000);
+  }
+  return { ok: false, error: "ویرایش دکمه‌های تلگرام ناموفق بود" };
+}
+
+/** Edit a sent message's text (text posts) or caption (media posts) on
+ *  Telegram/Bale. Returns {ok, error} — Eitaa/Rubika edits are not
+ *  attempted here; the caller reports them as unsupported. */
+export async function editPlatformMessage(platform: Platform, creds: { token: string; chatId: string }, messageId: number, newText: string, kind: MediaKind): Promise<{ ok: boolean; error?: string }> {
+  if (platform !== "telegram" && platform !== "bale") return { ok: false, error: platform === "eitaa" ? "ایتا ویرایش پیام را پشتیبانی نمی‌کند — پیام را دستی در ایتا ویرایش کنید" : "روبیکا ویرایش پیام را در این پنل پشتیبانی نمی‌کند" };
+  const base = platform === "telegram" ? "https://api.telegram.org" : "https://tapi.bale.ai";
+  const method = kind === "text" ? "editMessageText" : "editMessageCaption";
+  const field = kind === "text" ? "text" : "caption";
+  try {
+    const { json } = await fetchJson(`${base}/bot${creds.token}/${method}`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: creds.chatId, message_id: messageId, [field]: newText }),
+    }, 20_000);
+    if (json?.ok) return { ok: true };
+    return { ok: false, error: json?.description ?? "ویرایش ناموفق بود" };
+  } catch {
+    return { ok: false, error: "ارتباط با سرور پیام‌رسان برقرار نشد" };
+  }
+}
+
+/** Delete a sent message. Telegram/Bale: deleteMessage. Rubika: deleteMessage
+ *  is attempted (same shape); Eitaa: honestly unsupported — no delete API. */
+export async function deletePlatformMessage(platform: Platform, creds: { token: string; chatId: string }, messageId: number): Promise<{ ok: boolean; error?: string }> {
+  if (platform === "eitaa") return { ok: false, error: "ایتا حذف پیام را پشتیبانی نمی‌کند — پیام را دستی در ایتا حذف کنید" };
+  try {
+    if (platform === "rubika") {
+      const { json } = await fetchJson(`https://botapi.rubika.ir/v3/${creds.token}/deleteMessage`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ chat_id: creds.chatId, message_id: messageId }),
+      }, 20_000);
+      return json?.data ? { ok: true } : { ok: false, error: json?.status ? `روبیکا: ${json.status}` : "روبیکا حذف را نپذیرفت" };
+    }
+    const base = platform === "telegram" ? "https://api.telegram.org" : "https://tapi.bale.ai";
+    const { json } = await fetchJson(`${base}/bot${creds.token}/deleteMessage`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: creds.chatId, message_id: messageId }),
+    }, 20_000);
+    return json?.ok ? { ok: true } : { ok: false, error: json?.description ?? "حذف ناموفق بود" };
+  } catch {
+    return { ok: false, error: "ارتباط با سرور پیام‌رسان برقرار نشد" };
+  }
+}
+
 async function deleteTelegramMessage(base: string, token: string, chatId: string, messageId: number): Promise<void> {
   try {
     await fetchJson(`${base}/bot${token}/deleteMessage`, {

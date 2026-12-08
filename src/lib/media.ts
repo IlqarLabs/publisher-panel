@@ -50,17 +50,22 @@ export const TELEGRAM_DOWNLOAD_LIMIT_MB = 20; // Bot API hard limit
 
 export interface AudioMeta { title?: string; artist?: string; album?: string; duration?: number; hasCover?: boolean }
 
-/** Minimal ID3v2 parser (TIT2/TPE1/TPE2/TALB, UTF-8 + UTF-16) — no deps. */
+/** Minimal ID3v2 parser (TIT2/TPE1/TPE2/TALB, UTF-8 + UTF-16) — no deps.
+ *  Handles both v2.3 (plain 32-bit frame sizes) and v2.4 (synchsafe sizes). */
 export function parseId3(bytes: Uint8Array): AudioMeta {
   const meta: AudioMeta = {};
   if (bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) return meta;
+  const version = bytes[3];
   const size = ((bytes[6] & 0x7f) << 21) | ((bytes[7] & 0x7f) << 14) | ((bytes[8] & 0x7f) << 7) | (bytes[9] & 0x7f);
   let off = 10;
   const end = Math.min(10 + size, bytes.length);
-  const dec = (b: Uint8Array, enc: number) => enc === 3 ? new TextDecoder("utf-8").decode(b) : new TextDecoder("utf-16").decode(b);
+  const dec = (b: Uint8Array, enc: number) => enc === 3 ? new TextDecoder("utf-8").decode(b) : enc === 1 || enc === 2 ? new TextDecoder("utf-16").decode(b) : new TextDecoder("iso-8859-1").decode(b);
   while (off + 10 <= end) {
     const id = new TextDecoder().decode(bytes.slice(off, off + 4));
-    const fsize = (bytes[off + 4] << 24) | (bytes[off + 5] << 16) | (bytes[off + 6] << 8) | bytes[off + 7];
+    if (!/^[A-Z0-9]{4}$/.test(id)) break;
+    const fsize = version >= 4
+      ? ((bytes[off + 4] & 0x7f) << 21) | ((bytes[off + 5] & 0x7f) << 14) | ((bytes[off + 6] & 0x7f) << 7) | (bytes[off + 7] & 0x7f)
+      : (bytes[off + 4] << 24) | (bytes[off + 5] << 16) | (bytes[off + 6] << 8) | bytes[off + 7];
     if (fsize <= 0 || off + 10 + fsize > end) break;
     const payload = bytes.slice(off + 10, off + 10 + fsize);
     if (id === "APIC") meta.hasCover = true;
@@ -74,6 +79,104 @@ export function parseId3(bytes: Uint8Array): AudioMeta {
     off += 10 + fsize;
   }
   return meta;
+}
+
+function synchsafe(n: number): number[] {
+  return [(n >> 21) & 0x7f, (n >> 14) & 0x7f, (n >> 7) & 0x7f, n & 0x7f];
+}
+
+/**
+ * Rebuild an MP3's ID3 header as a small standard ID3v2.3 header with UTF-8
+ * tags (title/artist/album_artist/cover kept, everything else dropped).
+ * This is the fix the old panel applied: the original munajat MP3 had a
+ * >1 MB ID3v2.4 header (Adobe Audition XMP PRIV + 1 MB cover) that Eitaa's
+ * parser could not read, so Eitaa showed the file as a document and dropped
+ * the artist; the panel's `compressionPlan` claimed "id3_clean" but never
+ * actually rebuilt the header. Audio bytes are untouched — only the header.
+ * Returns the original bytes unchanged when there is no ID3v2 header or
+ * when parsing fails.
+ */
+export function rebuildId3v23(bytes: Uint8Array): Uint8Array {
+  if (bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) return bytes;
+  const version = bytes[3];
+  const headerSize = ((bytes[6] & 0x7f) << 21) | ((bytes[7] & 0x7f) << 14) | ((bytes[8] & 0x7f) << 7) | (bytes[9] & 0x7f);
+  const audioStart = 10 + headerSize;
+  if (audioStart >= bytes.length) return bytes;
+  const end = Math.min(audioStart, bytes.length);
+  let off = 10;
+  const texts: Record<string, string> = {};
+  let cover: { mime: string; type: number; data: Uint8Array } | null = null;
+  const dec = (b: Uint8Array, enc: number) => {
+    try {
+      return enc === 3 ? new TextDecoder("utf-8").decode(b) : enc === 1 || enc === 2 ? new TextDecoder("utf-16").decode(b) : new TextDecoder("iso-8859-1").decode(b);
+    } catch { return ""; }
+  };
+  while (off + 10 <= end) {
+    const id = new TextDecoder().decode(bytes.slice(off, off + 4));
+    if (!/^[A-Z0-9]{4}$/.test(id)) break;
+    const fsize = version >= 4
+      ? ((bytes[off + 4] & 0x7f) << 21) | ((bytes[off + 5] & 0x7f) << 14) | ((bytes[off + 6] & 0x7f) << 7) | (bytes[off + 7] & 0x7f)
+      : (bytes[off + 4] << 24) | (bytes[off + 5] << 16) | (bytes[off + 6] << 8) | bytes[off + 7];
+    if (fsize <= 0 || off + 10 + fsize > end) break;
+    const payload = bytes.slice(off + 10, off + 10 + fsize);
+    if (["TIT2", "TPE1", "TPE2", "TALB"].includes(id) && payload.length > 1) {
+      const v = dec(payload.slice(1), payload[0]).replace(/\0/g, "").trim();
+      if (v && !texts[id]) texts[id] = v;
+    } else if (id === "APIC" && payload.length > 4 && !cover) {
+      // APIC: [enc][mime\0][type][desc\0][image bytes]
+      let p = 1;
+      let mimeEnd = p;
+      while (mimeEnd < payload.length && payload[mimeEnd] !== 0) mimeEnd++;
+      const mime = new TextDecoder("iso-8859-1").decode(payload.slice(p, mimeEnd)) || "image/jpeg";
+      const type = payload[mimeEnd + 1] ?? 3;
+      let d = mimeEnd + 2;
+      if (payload[0] === 1 || payload[0] === 2) { while (d + 1 < payload.length && !(payload[d] === 0 && payload[d + 1] === 0)) d++; d += 2; }
+      else { while (d < payload.length && payload[d] !== 0) d++; d += 1; }
+      const data = payload.slice(d);
+      if (data.length > 0) cover = { mime, type, data };
+    }
+    off += 10 + fsize;
+  }
+  const enc = new TextEncoder();
+  const frames: Uint8Array[] = [];
+  const textFrame = (id: string, value: string) => {
+    const body = enc.encode(value);
+    const out = new Uint8Array(10 + 1 + body.length);
+    out.set(enc.encode(id), 0);
+    out[4] = ((1 + body.length) >> 24) & 0xff; out[5] = ((1 + body.length) >> 16) & 0xff;
+    out[6] = ((1 + body.length) >> 8) & 0xff; out[7] = (1 + body.length) & 0xff;
+    out[10] = 3; // UTF-8
+    out.set(body, 11);
+    frames.push(out);
+  };
+  if (texts.TIT2) textFrame("TIT2", texts.TIT2);
+  if (texts.TPE1) { textFrame("TPE1", texts.TPE1); textFrame("TPE2", texts.TPE1); }
+  if (texts.TALB) textFrame("TALB", texts.TALB);
+  if (cover) {
+    const mimeB = enc.encode(cover.mime);
+    const bodyLen = 1 + mimeB.length + 1 + 1 + 1 + cover.data.length;
+    const out = new Uint8Array(10 + bodyLen);
+    out.set(enc.encode("APIC"), 0);
+    out[4] = (bodyLen >> 24) & 0xff; out[5] = (bodyLen >> 16) & 0xff; out[6] = (bodyLen >> 8) & 0xff; out[7] = bodyLen & 0xff;
+    out[10] = 3; // UTF-8
+    let p = 11;
+    out.set(mimeB, p); p += mimeB.length; out[p++] = 0;
+    out[p++] = cover.type; out[p++] = 0; // empty description
+    out.set(cover.data, p);
+    frames.push(out);
+  }
+  const bodyLen = frames.reduce((n, f) => n + f.length, 0);
+  if (bodyLen === 0) return bytes; // nothing worth keeping — leave original
+  const header = new Uint8Array(10);
+  header[0] = 0x49; header[1] = 0x44; header[2] = 0x33; header[3] = 3; header[4] = 0;
+  const ss = synchsafe(bodyLen);
+  header[6] = ss[0]; header[7] = ss[1]; header[8] = ss[2]; header[9] = ss[3];
+  const out = new Uint8Array(10 + bodyLen + (bytes.length - audioStart));
+  out.set(header, 0);
+  let p = 10;
+  for (const f of frames) { out.set(f, p); p += f.length; }
+  out.set(bytes.slice(audioStart), p);
+  return out;
 }
 
 /** Canonical audio file name from the file's own tags: "هنرمند - اثر.mp3". */
