@@ -22,6 +22,8 @@
   .post { border-top:1px solid #334155; padding:12px 0; }
   label { display:block; margin:10px 0 4px; font-size:14px; }
   .grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+  .chform { border:1px solid #334155; border-radius:10px; padding:12px; margin-bottom:12px; }
+  .chform h3 { margin:0 0 8px; font-size:15px; }
   @media (max-width:600px){ .grid{ grid-template-columns:1fr } }
 </style>
 </head>
@@ -54,8 +56,22 @@
 
   <div class="card">
     <h2>⚙️ تنظیمات کانال‌ها</h2>
-    <div class="grid" id="channels"></div>
-    <p class="muted">توکن‌ها فقط در همین پنل وارد می‌شوند و رمزنگاری‌شده در D1 ذخیره می‌شوند؛ هرگز در کد یا گیت نمی‌روند. روبیکا: شناسه کانال GUID (c0…) لازم است. ایتا: توکن ایتایار + شناسه عددی کانال.</p>
+    <p class="muted">برای هر کانال توکن و آدرس را وارد کنید و «ذخیره» را بزنید. توکن‌ها فقط در همین پنل وارد می‌شوند و رمزنگاری‌شده در D1 ذخیره می‌شوند؛ هرگز در کد یا گیت نمی‌روند. اگر توکن را خالی بگذارید، توکن قبلی (در صورت وجود) حفظ می‌شود. روبیکا: شناسه کانال GUID (c0…) لازم است. ایتا: توکن ایتایار + شناسه عددی کانال.</p>
+    <div id="channels"></div>
+  </div>
+
+  <div class="card">
+    <h2>⚙️ تنظیمات عمومی</h2>
+    <label><input id="smartEnabled" type="checkbox" checked style="width:auto"> انتشار هوشمند فعال باشد (تلگرام → بقیه، بررسی هر ۱ دقیقه)</label>
+    <label>هدف فشرده‌سازی فایل‌های بزرگ (مگابایت)</label>
+    <select id="compressTarget">
+      <option value="12">۱۲ مگابایت</option>
+      <option value="19" selected>۱۹ مگابایت (پیش‌فرض)</option>
+      <option value="32">۳۲ مگابایت</option>
+      <option value="48">۴۸ مگابایت</option>
+    </select>
+    <div class="row" style="margin-top:12px"><button onclick="saveSettings()">ذخیره تنظیمات عمومی</button></div>
+    <p class="muted" id="settingsMsg"></p>
   </div>
 
   <div class="card">
@@ -107,10 +123,76 @@ async function login() {
   document.getElementById("loginMsg").textContent = r.ok ? "وارد شدید ✅" : (r.error || "خطا");
   if (r.ok) { loadChannels(); loadPosts(); loadSmart(); }
 }
-async function loadChannels() {
-  const r = await api("/api/channels");
+const CHANNEL_DEFAULTS = {
+  telegram: { name: "کتابخوانی معنوی", address: "@spiritual_mind", channel_link: "https://t.me/spiritual_mind", link_finder_url: "", addressHint: "آیدی کانال با @ — مثل @spiritual_mind" },
+  bale: { name: "کتابخوانی معنوی", address: "@spiritual_mind1", channel_link: "https://ble.ir/spiritual_mind1", link_finder_url: "", addressHint: "آیدی کانال با @ — مثل @spiritual_mind1" },
+  rubika: { name: "کتابخوانی معنوی", address: "", channel_link: "https://rubika.ir/spiritual_mind", link_finder_url: "", addressHint: "شناسه GUID کانال — مثل c0CFVFy062f66706611214aa09318122" },
+  eitaa: { name: "کتابخوانی معنوی", address: "11316188", channel_link: "https://eitaa.com/spiritual_mind1", link_finder_url: "", addressHint: "شناسه عددی کانال — مثل 11316188" },
+};
+const CHANNEL_LABELS = { telegram: "تلگرام", bale: "بله", rubika: "روبیکا", eitaa: "ایتا" };
+const CHANNEL_TOKEN_LABELS = { telegram: "توکن ربات تلگرام", bale: "توکن ربات بله", rubika: "توکن ربات روبیکا", eitaa: "توکن ایتایار (API)" };
+let savedChannels = {};
+function esc(s) { return String(s ?? "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/"/g,"&quot;"); }
+function renderChannelForms() {
   const el = document.getElementById("channels");
-  el.innerHTML = (r.channels||[]).map(c => `<div><b>${c.platform}</b> — ${c.name||""} <span class="muted">${c.address||""}</span></div>`).join("") || '<p class="muted">هنوز کانالی ثبت نشده — از API یا فرم تنظیمات اضافه کنید.</p>';
+  el.innerHTML = PLATFORMS.map(([p]) => {
+    const d = CHANNEL_DEFAULTS[p], s = savedChannels[p] || {};
+    const name = s.name ?? d.name, address = s.address ?? d.address, link = s.channel_link ?? d.channel_link, finder = s.link_finder_url ?? d.link_finder_url;
+    return `<div class="chform"><h3>${CHANNEL_LABELS[p]} ${s.token_hint ? `<span class="badge sent">توکن ثبت شده (…${esc(s.token_hint)})</span>` : `<span class="badge">توکن ثبت نشده</span>`}</h3>
+    <label>نام کانال</label><input id="ch-${p}-name" value="${esc(name)}">
+    <label>آدرس کانال</label><input id="ch-${p}-address" value="${esc(address)}" placeholder="${esc(d.addressHint)}" dir="ltr" style="text-align:left">
+    <label>${CHANNEL_TOKEN_LABELS[p]}</label><input id="ch-${p}-token" type="password" placeholder="${s.token_hint ? "خالی = حفظ توکن قبلی" : "توکن را وارد کنید"}" dir="ltr" style="text-align:left">
+    <label>لینک کانال (پایان هر پست)</label><input id="ch-${p}-link" value="${esc(link)}" dir="ltr" style="text-align:left">
+    <label>لینک‌یاب (اختیاری)</label><input id="ch-${p}-finder" value="${esc(finder)}" dir="ltr" style="text-align:left">
+    <div class="row" style="margin-top:10px"><button onclick="saveChannel('${p}')">💾 ذخیره ${CHANNEL_LABELS[p]}</button><button class="ghost" onclick="testChannel('${p}')">🔌 تست اتصال</button></div>
+    <p class="muted" id="ch-${p}-msg"></p></div>`;
+  }).join("");
+}
+async function loadChannels() {
+  let r = { channels: [] };
+  try { r = await api("/api/channels"); } catch (e) { /* not logged in yet — forms still render with defaults */ }
+  savedChannels = {};
+  (r.channels || []).forEach(c => { savedChannels[c.platform] = c; });
+  renderChannelForms();
+}
+async function saveChannel(platform) {
+  const msg = document.getElementById(`ch-${platform}-msg`);
+  const address = document.getElementById(`ch-${platform}-address`).value.trim();
+  const token = document.getElementById(`ch-${platform}-token`).value.trim();
+  if (!address) { msg.textContent = "آدرس کانال را وارد کنید."; return; }
+  if (!token && !savedChannels[platform]?.token_hint) { msg.textContent = "توکن را وارد کنید — هنوز توکنی برای این کانال ثبت نشده است."; return; }
+  msg.textContent = "در حال ذخیره…";
+  let r;
+  try {
+    r = await api("/api/channels", { method: "POST", body: JSON.stringify({
+      platform, name: document.getElementById(`ch-${platform}-name`).value.trim(),
+      address, token: token || undefined,
+      channel_link: document.getElementById(`ch-${platform}-link`).value.trim(),
+      link_finder_url: document.getElementById(`ch-${platform}-finder`).value.trim(),
+    }) });
+  } catch (e) { msg.textContent = "خطا در اتصال به سرور — دوباره تلاش کنید."; return; }
+  if (r.ok) { msg.textContent = "ذخیره شد ✅"; document.getElementById(`ch-${platform}-token`).value = ""; await loadChannels(); }
+  else msg.textContent = "❌ " + (r.error || "ذخیره ناموفق بود");
+}
+async function testChannel(platform) {
+  const msg = document.getElementById(`ch-${platform}-msg`);
+  msg.textContent = "در حال تست اتصال…";
+  let r;
+  try { r = await api("/api/test-connection", { method: "POST", body: JSON.stringify({ platform }) }); }
+  catch (e) { msg.textContent = "خطا در اتصال به سرور — دوباره تلاش کنید."; return; }
+  msg.textContent = r.ok ? `اتصال برقرار شد ✅${r.name ? " — @" + r.name : ""}` : ("❌ " + (r.error || "اتصال ناموفق بود"));
+}
+async function saveSettings() {
+  const msg = document.getElementById("settingsMsg");
+  msg.textContent = "در حال ذخیره…";
+  let r;
+  try {
+    r = await api("/api/settings", { method: "POST", body: JSON.stringify({
+      smart_enabled: document.getElementById("smartEnabled").checked ? "1" : "0",
+      compress_target_mb: document.getElementById("compressTarget").value,
+    }) });
+  } catch (e) { msg.textContent = "خطا در اتصال به سرور — دوباره تلاش کنید."; return; }
+  msg.textContent = r.ok ? "تنظیمات ذخیره شد ✅" : ("❌ " + (r.error || "ذخیره ناموفق بود"));
 }
 async function loadSmart() {
   const r = await api("/api/smart-status");

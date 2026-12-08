@@ -22,11 +22,13 @@ export async function decryptToken(key: CryptoKey, enc: string): Promise<string>
   return new TextDecoder().decode(data);
 }
 
-// Passwords: PBKDF2-SHA256, 200k iterations. v1 single-owner login only.
+// Passwords: PBKDF2-SHA256, 100k iterations — Cloudflare Workers WebCrypto
+// rejects iteration counts above 100,000 (NotSupportedError), so 200k broke
+// every login/setup with a 500. v1 single-owner login only.
 export async function hashPassword(password: string, saltB64: string): Promise<string> {
   const salt = Uint8Array.from(atob(saltB64), (c) => c.charCodeAt(0));
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations: 200_000, hash: "SHA-256" }, key, 256);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations: 100_000, hash: "SHA-256" }, key, 256);
   return btoa(String.fromCharCode(...new Uint8Array(bits)));
 }
 
