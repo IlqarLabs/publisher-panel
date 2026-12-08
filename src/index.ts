@@ -135,6 +135,7 @@ export default {
     if (path === "/api/setup" && req.method === "POST") {
       const { email, password } = await req.json() as any;
       if (email !== (env.ADMIN_EMAIL ?? "javad.rashidi.1995@gmail.com")) return json({ ok: false, error: "ایمیل مجاز نیست" }, 403);
+      if (typeof password !== "string" || password.length < 6) return json({ ok: false, error: "رمز عبور باید حداقل ۶ حرف باشد" }, 400);
       const existing: any = await env.DB.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
       if (existing) return json({ ok: false, error: "حساب قبلاً ساخته شده است" }, 409);
       const salt = newSalt();

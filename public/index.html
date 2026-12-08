@@ -31,8 +31,12 @@
   <div class="card" id="loginCard">
     <h2>ورود</h2>
     <div class="row"><input id="email" type="email" placeholder="ایمیل" style="flex:1"><input id="password" type="password" placeholder="رمز عبور" style="flex:1"><button onclick="login()">ورود</button></div>
-    <p class="muted">اولین بار: با <code>/api/setup</code> حساب مالک ساخته می‌شود (ایمیل مدیر در wrangler secrets).</p>
     <p class="muted" id="loginMsg"></p>
+    <hr style="border:0;border-top:1px solid #334155;margin:16px 0">
+    <h2>🆕 اولین بار: ساخت حساب مالک</h2>
+    <p class="muted">اگر هنوز حسابی نساخته‌اید، اینجا حساب مالک را بسازید — فقط یک بار. بعد از آن با همان ایمیل و رمز وارد شوید.</p>
+    <div class="row"><input id="setupEmail" type="email" value="javad.rashidi.1995@gmail.com" style="flex:1"><input id="setupPassword" type="password" placeholder="رمز عبور جدید (حداقل ۶ حرف)" style="flex:1"><button onclick="setupOwner()">ساخت حساب مالک</button></div>
+    <p class="muted" id="setupMsg"></p>
   </div>
 
   <div class="card">
@@ -70,6 +74,33 @@ const PLATFORMS = [["telegram","تلگرام"],["bale","بله"],["rubika","رو
 async function api(path, opts={}) {
   const r = await fetch(path, { ...opts, headers: { "content-type":"application/json", ...(opts.headers||{}) } });
   return r.json();
+}
+async function setupOwner() {
+  const email = document.getElementById("setupEmail").value.trim();
+  const password = document.getElementById("setupPassword").value;
+  const msg = document.getElementById("setupMsg");
+  if (!email || password.length < 6) { msg.textContent = "ایمیل را کامل کنید و رمزی با حداقل ۶ حرف بزنید."; return; }
+  msg.textContent = "در حال ساخت حساب…";
+  let r;
+  try {
+    r = await api("/api/setup", { method: "POST", body: JSON.stringify({ email, password }) });
+  } catch (e) { msg.textContent = "خطا در اتصال به سرور — دوباره تلاش کنید."; return; }
+  if (r.ok) {
+    msg.textContent = "حساب مالک ساخته شد ✅ در حال ورود…";
+    document.getElementById("email").value = email;
+    document.getElementById("password").value = password;
+    document.getElementById("setupPassword").value = "";
+    await login();
+    return;
+  }
+  if ((r.error || "").includes("قبلاً ساخته")) {
+    msg.textContent = "حساب ساخته شده — وارد شوید ✅";
+    document.getElementById("email").value = email;
+    document.getElementById("loginMsg").textContent = "حساب شما از قبل ساخته شده — رمزتان را بزنید و وارد شوید.";
+    document.getElementById("password").focus();
+    return;
+  }
+  msg.textContent = "❌ " + (r.error || "ساخت حساب ناموفق بود");
 }
 async function login() {
   const r = await api("/api/login", { method:"POST", body: JSON.stringify({ email: document.getElementById("email").value, password: document.getElementById("password").value }) });
