@@ -138,29 +138,37 @@ async function rubikaSend(token: string, chatId: string, input: SendInput): Prom
   return { ok: false, error: "روبیکا در دسترس نبود؛ دوباره تلاش کنید.", retryable: true };
 }
 
-/** Eitaa via EitaaYar — send-only. No sendAudio, no title/performer params. */
+/** Eitaa via EitaaYar — send-only. No sendAudio, no title/performer params.
+ *  Root cause of the 2026-12-08 failure (post «یانور», text-only): this
+ *  function sent EVERYTHING — including plain text — to /sendFile with no
+ *  file attached, and EitaaYar rejected it. Text must go to /sendMessage.
+ *  Two more bugs hid the real cause: (1) EitaaYar answers in Telegram
+ *  shape {ok, error_code, description} — the code only read json.message,
+ *  so the real error was swallowed and replaced by a generic fallback;
+ *  (2) the documented URL form is /api/TOKEN/METHOD — token in the path,
+ *  not only in the body. Both are fixed here. */
 export async function eitaaSend(apiUrl: string, token: string, channelId: string, input: SendInput): Promise<SendResult> {
   const endpoint = apiUrl.replace(/\/$/, "");
-  const body: Record<string, unknown> = { token, chat_id: channelId, text: input.text };
-  if (input.kind !== "text" && input.file) {
-    // sendFile only; file name + ID3 tags are the only artist/title signals Eitaa sees.
-    body.file_name = input.file.name;
-    body.file = input.file.bytes; // multipart handled by caller via FormData in index.ts
-  }
+  const isText = input.kind === "text" || !input.file;
+  const method = isText ? "sendMessage" : "sendFile";
   // Text: 3 attempts x 20s; file: 2 attempts (size-based timeout). Transient/5xx only.
-  const attempts = input.kind === "text" ? 3 : 2;
+  const attempts = isText ? 3 : 2;
   for (let attempt = 0; attempt < attempts; attempt++) {
     try {
       const form = new FormData();
       form.append("token", token);
       form.append("chat_id", channelId);
       form.append("text", input.text);
-      if (input.file) form.append("file", new Blob([input.file.bytes], { type: input.file.mime }), input.file.name);
-      const { status, json } = await fetchJson(`${endpoint}/sendFile`, { method: "POST", body: form },
-        input.kind === "text" ? 20_000 : 60_000);
+      if (!isText && input.file) form.append("file", new Blob([input.file.bytes], { type: input.file.mime }), input.file.name);
+      const { status, json } = await fetchJson(`${endpoint}/${token}/${method}`, { method: "POST", body: form },
+        isText ? 20_000 : 60_000);
       if (json?.ok || json?.status === "ok") return { ok: true };
       if (status >= 500) { await sleep(1000 * (attempt + 1)); continue; }
-      return { ok: false, error: json?.message ?? "ایتایار خطا داد — اعتبار یا توکن را بررسی کنید", retryable: false };
+      // EitaaYar error shape is Telegram-like: {ok:false, error_code, description}.
+      const detail = json?.description ?? json?.message ?? json?.error ?? null;
+      const code = json?.error_code ?? status;
+      if (code === 401 || code === 403) return { ok: false, error: `توکن ایتایار معتبر نیست (خطای ${code}) — توکن را دوباره وارد کنید`, retryable: false };
+      return { ok: false, error: detail ? `ایتایار خطا داد (${code}): ${detail}` : `ایتایار خطا داد (کد ${code}) — اعتبار یا توکن را بررسی کنید`, retryable: false };
     } catch {
       if (attempt === attempts - 1) return { ok: false, error: "ارتباط با سرور ایتایار برقرار نشد یا مهلتش تمام شد؛ دوباره تلاش کنید.", retryable: true };
       await sleep(1000 * (attempt + 1));
@@ -272,8 +280,13 @@ export async function testConnection(platform: Platform, token: string, eitaaApi
       return { ok: false, error: "توکن روبیکا معتبر نیست" };
     }
     if (platform === "eitaa") {
-      const { json } = await fetchJson(`${(eitaaApiUrl ?? "https://eitaayar.ir/api").replace(/\/$/, "")}/getMe`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token }) }, 20_000);
-      return json?.ok ? { ok: true } : { ok: false, error: json?.message ?? json?.error ?? "توکن ایتایار معتبر نیست" };
+      // Documented form: /api/TOKEN/getMe (token in the path). EitaaYar
+      // errors are Telegram-shaped: {ok:false, error_code, description}.
+      const base = (eitaaApiUrl ?? "https://eitaayar.ir/api").replace(/\/$/, "");
+      const { json } = await fetchJson(`${base}/${token}/getMe`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token }) }, 20_000);
+      if (json?.ok) return { ok: true };
+      const detail = json?.description ?? json?.message ?? json?.error;
+      return { ok: false, error: detail ? `ایتایار: ${detail} (کد ${json?.error_code ?? "؟"})` : "توکن ایتایار معتبر نیست" };
     }
     const base = platform === "telegram" ? "https://api.telegram.org" : "https://tapi.bale.ai";
     const { status, json } = await fetchJson(`${base}/bot${token}/getMe`, { method: "GET" }, 20_000);

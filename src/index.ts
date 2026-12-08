@@ -138,8 +138,10 @@ async function deliverAlbum(env: Env, userId: string, post: any, files: { kind: 
   }
 }
 
-/** Deliver one post to all enabled targets; records a delivery row per platform. */
-async function deliver(env: Env, userId: string, post: any, files: { kind: string; bytes: Uint8Array; name: string; mime: string }[]): Promise<void> {
+/** Deliver one post to all enabled targets; records a delivery row per platform.
+ *  `only` restricts delivery to given platforms (used by /api/retry so a
+ *  failed Eitaa copy can be re-sent without duplicating Telegram/Bale/Rubika). */
+async function deliver(env: Env, userId: string, post: any, files: { kind: string; bytes: Uint8Array; name: string; mime: string }[], only?: Platform[]): Promise<void> {
   if (files.length > 1) { await deliverAlbum(env, userId, post, files); return; }
   const channels = await getChannels(env, userId);
   const settings = await getSettings(env, userId);
@@ -154,6 +156,7 @@ async function deliver(env: Env, userId: string, post: any, files: { kind: strin
     canonicalName = canonicalAudioName(meta, post.file_name ?? "audio.mp3");
   }
   for (const platform of PLATFORMS) {
+    if (only && !only.includes(platform)) continue;
     const ch = channels.find((c: any) => c.platform === platform && c.enabled);
     if (!ch) continue;
     const token = await getToken(env, userId, platform);
@@ -339,6 +342,25 @@ export default {
         .bind(postId, userId, "panel", text, kind, fileName, Date.now()).run();
       await deliver(env, userId, { id: postId, text, kind, file_name: fileName }, files);
       return json({ ok: true, post_id: postId });
+    }
+
+    // --- Retry a failed delivery (text posts only) ---
+    // Files are never stored in the no-R2 panel, so a failed file post
+    // cannot be re-sent from history — it must be published again from the
+    // composer. A text post re-sends ONLY the failed platform(s) (or the
+    // platform named in the body), never the ones that already succeeded.
+    if (path === "/api/retry" && req.method === "POST") {
+      const { post_id, platform } = await req.json() as any;
+      const post: any = await env.DB.prepare("SELECT * FROM posts WHERE id = ? AND user_id = ?").bind(post_id, userId).first();
+      if (!post) return json({ ok: false, error: "پست پیدا نشد" }, 404);
+      if (post.kind !== "text") return json({ ok: false, error: "فایل این پست ذخیره نشده — برای ارسال دوباره، از اول منتشر کنید." }, 400);
+      const { results: drows } = await env.DB.prepare("SELECT platform FROM deliveries WHERE post_id = ? AND status = 'failed'").bind(post_id).all();
+      let targets = (drows ?? []).map((d: any) => d.platform as Platform);
+      if (typeof platform === "string" && PLATFORMS.includes(platform as Platform)) targets = [platform as Platform];
+      if (!targets.length) return json({ ok: false, error: "این پست تحویل ناموفقی ندارد" }, 400);
+      await deliver(env, userId, post, [], targets);
+      const { results: after } = await env.DB.prepare("SELECT platform, status, error FROM deliveries WHERE post_id = ?").bind(post_id).all();
+      return json({ ok: true, deliveries: after ?? [] });
     }
 
     // --- History / retry / smart status ---

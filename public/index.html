@@ -344,10 +344,23 @@ async function loadSmart() {
   renderSmartToggle();
   el.textContent = "آخرین بررسی: " + (r.lastNote || "—") + (smartOn ? "" : " — انتشار هوشمند خاموش است؛ پست‌های تلگرام فوروارد نمی‌شوند.");
 }
+async function retryPost(postId, platform) {
+  const msg = document.getElementById(`retry-${postId}`);
+  if (msg) msg.textContent = "در حال تلاش مجدد…";
+  let r;
+  try { r = await api("/api/retry", { method: "POST", body: JSON.stringify({ post_id: postId, platform }) }); }
+  catch (e) { if (msg) msg.textContent = "خطا در اتصال به سرور — دوباره تلاش کنید."; return; }
+  if (msg) msg.textContent = r.ok ? "تلاش مجدد انجام شد ✅ — وضعیت بالا به‌روز شد." : ("❌ " + (r.error || "تلاش مجدد ناموفق بود"));
+  await loadPosts();
+}
 async function loadPosts() {
   const r = await api("/api/posts");
   const el = document.getElementById("posts");
-  el.innerHTML = (r.posts||[]).map(p => `<div class="post"><div>${(p.text||"").slice(0,200)}</div><div class="muted">${p.file_name||""} ${p.missing_files && p.missing_files!=="[]" ? "⚠️ فایل ناقص" : ""}</div><div>${(p.deliveries||[]).map(d=>`<span class="badge ${d.status}">${d.platform}: ${d.status==="sent"?"رسید":"ناموفق"}</span>`).join(" ")}</div></div>`).join("") || '<p class="muted">پستی نیست.</p>';
+  el.innerHTML = (r.posts||[]).map(p => {
+    const failed = (p.deliveries||[]).filter(d=>d.status==="failed");
+    const retryBtn = failed.length ? `<div style="margin-top:6px">${failed.map(d=>`<button class="ghost" onclick="retryPost('${p.id}','${d.platform}')">🔁 تلاش مجدد ${d.platform}</button>`).join(" ")}</div><div class="muted" id="retry-${p.id}"></div>` : "";
+    return `<div class="post"><div>${(p.text||"").slice(0,200)}</div><div class="muted">${p.file_name||""} ${p.missing_files && p.missing_files!=="[]" ? "⚠️ فایل ناقص" : ""}</div><div>${(p.deliveries||[]).map(d=>`<span class="badge ${d.status}">${d.platform}: ${d.status==="sent"?"رسید":"ناموفق"}${d.error ? " — " + esc(d.error) : ""}</span>`).join(" ")}</div>${retryBtn}</div>`;
+  }).join("") || '<p class="muted">پستی نیست.</p>';
 }
 let selectedFile = null;
 document.getElementById("file").addEventListener("change", (e) => {
