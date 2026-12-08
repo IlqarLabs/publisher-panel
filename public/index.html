@@ -55,6 +55,8 @@
     <label>فایل (تا ۵۰ مگابایت — عکس، صوت، ویدیو، سند)</label>
     <input id="file" type="file">
     <p class="muted" id="fileInfo"></p>
+    <button id="retryConvertBtn" class="ghost" style="display:none" onclick="retryConvert()">🔄 تلاش دوباره تبدیل</button>
+    <p class="muted">اگه فایل اصلی بالای ۵۰ مگ باشه، سرور قبولش نمی‌کنه — اون موقع نسخه کم‌حجمِ تبدیل‌شده به هر ۴ کانال می‌ره.</p>
     <div class="row" style="margin-top:12px">
       <button id="publishBtn" onclick="publish()">🚀 انتشار همزمان در ۴ کانال</button>
       <button class="ghost" onclick="loadPosts()">🔄 تازه‌سازی تاریخچه</button>
@@ -378,25 +380,40 @@ function targetMb() { const el = document.getElementById("compressTarget"); retu
 function mb(n) { return (n / 1048576).toFixed(1); }
 function setFileInfo(t) { document.getElementById("fileInfo").textContent = t; }
 function loadScript(src) {
-  return new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => rej(new Error("load")); document.head.appendChild(s); });
+  return new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => rej(new Error("دانلود ابزار تبدیل از " + src.split("/")[2] + " نشد")); document.head.appendChild(s); });
 }
+// ffmpeg.wasm 0.12 single-thread core — works without cross-origin
+// isolation (no SharedArrayBuffer needed). Loaded on demand only when a
+// big video/audio file is actually selected. BUG FIX (2026-12-08): the
+// jsdelivr CDN alone failed on the user's phone (the ~30 MB download
+// never completed), so conversion silently produced nothing and the
+// publish went out Telegram-only. Now unpkg is tried as a second CDN
+// before giving up, and the real error is reported to the user.
+const FFMPEG_CDNS = [
+  { js: "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.min.js", core: "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js" },
+  { js: "https://unpkg.com/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.min.js", core: "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js" },
+];
 let ffmpegPromise = null;
 async function loadFfmpeg() {
   if (ffmpegPromise) return ffmpegPromise;
   ffmpegPromise = (async () => {
-    // ffmpeg.wasm 0.12 single-thread core — works without cross-origin
-    // isolation (no SharedArrayBuffer needed). Loaded on demand only when
-    // a big video/audio file is actually selected.
-    if (!window.FFmpeg) await loadScript("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.min.js");
-    const ff = window.FFmpeg.createFFmpeg({ log: false, corePath: "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js" });
-    await ff.load();
-    return ff;
+    let lastErr = null;
+    for (const cdn of FFMPEG_CDNS) {
+      try {
+        if (!window.FFmpeg) await loadScript(cdn.js);
+        const ff = window.FFmpeg.createFFmpeg({ log: false, corePath: cdn.core });
+        await ff.load();
+        return ff;
+      } catch (e) { lastErr = e; }
+    }
+    throw lastErr || new Error("بارگذاری ابزار تبدیل نشد");
   })();
   ffmpegPromise.catch(() => { ffmpegPromise = null; });
   return ffmpegPromise;
 }
 async function convertWithFfmpeg(file, kind) {
   const ff = await loadFfmpeg();
+  try { ff.setProgress(({ ratio }) => { if (isFinite(ratio)) setFileInfo(`🔄 در حال تبدیل ${file.name}… ${Math.round(ratio * 100)}٪`); }); } catch (e) {}
   const ext = (file.name.split(".").pop() || "").toLowerCase();
   const inName = "in." + (ext || (kind === "video" ? "mp4" : "mp3"));
   const outName = kind === "video" ? "out.mp4" : "out.mp3";
@@ -416,32 +433,13 @@ async function convertWithFfmpeg(file, kind) {
   const name = kind === "video" ? file.name.replace(/\.[^.]+$/, ".mp4") : file.name.replace(/\.[^.]+$/i, ".mp3");
   return new File([data], name, { type: mime });
 }
-// Native fallback for video when ffmpeg.wasm cannot load (e.g. CDN blocked):
-// re-encode with MediaRecorder at ~1.2 Mbps video / 96k audio. Output is
-// MP4 on browsers that support it, otherwise WebM.
-async function convertVideoFallback(file) {
-  const url = URL.createObjectURL(file);
-  const video = document.createElement("video");
-  video.src = url; video.playsInline = true; video.volume = 0.01;
-  await new Promise((res, rej) => { video.onloadedmetadata = res; video.onerror = () => rej(new Error("video")); });
-  await video.play().catch(() => {});
-  const stream = video.captureStream ? video.captureStream() : null;
-  if (!stream) throw new Error("captureStream");
-  const mime = ["video/mp4;codecs=avc1,mp4a", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm"].find(m => { try { return MediaRecorder.isTypeSupported(m); } catch (e) { return false; } }) || "";
-  const rec = new MediaRecorder(stream, { mimeType: mime || undefined, videoBitsPerSecond: 1200000, audioBitsPerSecond: 96000 });
-  const chunks = [];
-  rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
-  const done = new Promise(res => { rec.onstop = res; });
-  rec.start(500);
-  await new Promise(res => { video.onended = res; setTimeout(res, (video.duration || 60) * 1000 + 3000); });
-  if (rec.state !== "inactive") rec.stop();
-  await done;
-  video.pause(); URL.revokeObjectURL(url);
-  const type = (mime.split(";")[0] || "video/webm");
-  const blob = new Blob(chunks, { type });
-  const name = type.includes("mp4") ? file.name.replace(/\.[^.]+$/, ".mp4") : file.name.replace(/\.[^.]+$/, ".webm");
-  return new File([blob], name, { type });
-}
+// REMOVED (2026-12-08): the old MediaRecorder fallback produced WebM on
+// Android Chrome — and WebM is poison for the Iranian platforms: Rubika's
+// docs allow Video ONLY as MP4, and Bale's sendVideo 500s on it, while
+// Telegram/Eitaa accept anything. The result was the confusing partial
+// failure of 2026-12-08 13:50 (Telegram+Eitaa sent, Bale+Rubika failed).
+// If ffmpeg.wasm cannot load, conversion now FAILS LOUDLY with a clear
+// message instead of producing a file that can never reach Bale/Rubika.
 // Photos: native canvas resize, no CDN needed. Max 2560px, JPEG q0.85
 // (then q0.7 if still over target). EXIF orientation honoured where the
 // browser supports it.
@@ -467,9 +465,15 @@ async function convertPhoto(file) {
   const name = file.name.replace(/\.(png|webp|heic|heif|bmp|gif)$/i, ".jpg");
   return new File([last], name, { type: "image/jpeg" });
 }
-document.getElementById("file").addEventListener("change", async (e) => {
-  const f = e.target.files[0];
-  selectedFile = f || null; convertedFile = null;
+// Conversion extracted so it can be retried from the "تلاش دوباره تبدیل"
+// button — BUG FIX (2026-12-08): when conversion failed, convertedFile
+// stayed null and publish() silently sent the unconverted original, so
+// Telegram got it and the other three channels failed. The real error is
+// now shown (not a generic message) and a retry button appears.
+async function runConversion(f) {
+  const retryBtn = document.getElementById("retryConvertBtn");
+  if (retryBtn) retryBtn.style.display = "none";
+  convertedFile = null;
   if (!f) { setFileInfo(""); return; }
   const t = targetMb();
   if (f.size <= t * 1048576) {
@@ -486,27 +490,50 @@ document.getElementById("file").addEventListener("change", async (e) => {
   try {
     let out = null;
     if (kind === "photo") out = await convertPhoto(f);
-    else {
-      try { out = await convertWithFfmpeg(f, kind); }
-      catch (err) {
-        if (kind === "video") { setFileInfo("⚠️ تبدیل اصلی نشد — در حال تلاش با روش جایگزین…"); out = await convertVideoFallback(f); }
-        else throw err;
-      }
-    }
+    else out = await convertWithFfmpeg(f, kind); // no WebM fallback: see note above — a WebM variant can never reach Bale/Rubika
     if (out && out.size < f.size) {
       convertedFile = out;
-      setFileInfo(`✅ تبدیل شد: ${f.name} — ${mb(f.size)} مگ ← ${mb(out.size)} مگ. نسخه اصلی به تلگرام می‌رود، نسخه کم‌حجم به بله/روبیکا/ایتا.`);
+      setFileInfo(`✅ تبدیل شد (${out.type || "MP4"}): ${f.name} — ${mb(f.size)} مگ ← ${mb(out.size)} مگ. نسخه اصلی به تلگرام می‌رود، نسخه کم‌حجم به بله/روبیکا/ایتا.`);
     } else if (out) {
       convertedFile = null;
-      setFileInfo(`⚠️ تبدیل انجام شد ولی حجم کم نشد (${mb(out.size)} مگ) — فایل اصلی فرستاده می‌شود؛ در بله/روبیکا/ایتا ممکن است ناموفق شود.`);
+      setFileInfo(`⚠️ تبدیل انجام شد ولی حجم کم نشد (${mb(out.size)} مگ) — در بله/روبیکا/ایتا ممکن است ناموفق شود.`);
+      if (retryBtn) retryBtn.style.display = "";
     }
   } catch (err) {
     convertedFile = null;
-    setFileInfo(`❌ تبدیل این فایل در مرورگر نشد (${kind === "audio" ? "صدا" : kind === "video" ? "ویدیو" : "عکس"}) — فایل اصلی فقط به تلگرام می‌رود؛ برای بله/روبیکا/ایتا اول با ffmpeg کم‌حجمش کنید یا اینترنت را چک کنید (تبدیل ویدیو/صدا به اینترنت نیاز دارد).`);
+    setFileInfo(`❌ تبدیل این فایل نشد: ${err && err.message ? err.message : "خطای نامشخص"} — اگر اینترنت ضعیف است، «تلاش دوباره تبدیل» را بزنید؛ وگرنه فایل را اول با ffmpeg کم‌حجم کنید.`);
+    if (retryBtn) retryBtn.style.display = "";
   } finally { converting = false; }
+}
+async function retryConvert() { if (selectedFile && !converting) await runConversion(selectedFile); }
+document.getElementById("file").addEventListener("change", async (e) => {
+  const f = e.target.files[0];
+  selectedFile = f || null; convertedFile = null;
+  await runConversion(f);
 });
 function fileKindOf(f) {
   return f.type.startsWith("image/") ? "photo" : f.type.startsWith("audio/") ? "audio" : f.type.startsWith("video/") ? "video" : "document";
+}
+// POST a publish form with upload-progress (XHR: fetch has no upload
+// progress, and a 30-50 MB original upload from a phone can take minutes
+// with no feedback — the user thought "nothing happened"). Same safe JSON
+// parsing / Persian errors as postPublishForm.
+function xhrPostPublishForm(fd, url, onProgress) {
+  return new Promise((resolve, reject) => {
+    const x = new XMLHttpRequest();
+    x.open("POST", url);
+    x.timeout = 600000; // 10 min — big uploads from a phone are slow
+    if (x.upload && onProgress) x.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(Math.round(e.loaded / e.total * 100)); };
+    x.onload = () => {
+      let j = null;
+      try { j = JSON.parse(x.responseText); } catch (e) { return reject(new Error("سرور پاسخ نامعتبر داد (کد " + x.status + ") — دوباره تلاش کنید.")); }
+      if (x.status < 200 || x.status >= 300 || !j.ok) return reject(new Error(j.error || ("خطای سرور (کد " + x.status + ")")));
+      resolve(j);
+    };
+    x.onerror = () => reject(new Error("ارتباط با سرور برقرار نشد — اینترنت را چک کنید و دوباره تلاش کنید."));
+    x.ontimeout = () => reject(new Error("آپلود خیلی طول کشید و قطع شد — اینترنت را چک کنید یا فایل کوچک‌تری بفرستید."));
+    x.send(fd);
+  });
 }
 // POST a publish form and parse the JSON answer safely. The old publish()
 // did `await fetch(...); await r.json()` with no try/catch — if the upload
@@ -545,17 +572,99 @@ async function publish() {
   if (btn) btn.disabled = true;
   try {
     const text = document.getElementById("text").value;
+    // BUG FIX (2026-12-08): an oversize file whose conversion failed used
+    // to publish silently — Telegram got the original, the other three
+    // failed. Stop and ask instead of degrading silently.
+    if (selectedFile && !convertedFile && selectedFile.size > targetMb() * 1048576 && fileKindOf(selectedFile) !== "document") {
+      const goTelegramOnly = confirm(`تبدیل فایل «${selectedFile.name}» (${mb(selectedFile.size)} مگ) انجام نشد، پس بله/روبیکا/ایتا نمی‌توانند آن را بگیرند.\nفقط به تلگرام بفرستم؟\n(برای تلاش دوباره تبدیل، «تلاش دوباره تبدیل» را بزنید.)`);
+      if (!goTelegramOnly) { setMsg("❌ انتشار متوقف شد — اول «تلاش دوباره تبدیل» را بزنید یا فایل کوچک‌تری انتخاب کنید."); return; }
+      setMsg("📤 در حال انتشار فقط به تلگرام…");
+      const fd = new FormData();
+      fd.append("text", text);
+      fd.append("file", selectedFile);
+      fd.append("kind", fileKindOf(selectedFile));
+      fd.append("only", "telegram");
+      const j = await postPublishForm(fd, "/api/publish");
+      setMsg("منتشر شد ✅ (فقط تلگرام) — " + deliverySummary(j.deliveries) + " — بله/روبیکا/ایتا این فایل را نگرفتند چون تبدیل نشد.");
+      selectedFile = null; convertedFile = null;
+      document.getElementById("file").value = "";
+      document.getElementById("text").value = "";
+      setFileInfo("");
+      return;
+    }
     if (convertedFile && selectedFile) {
+      // Avoid duplicating Telegram when re-publishing after a failed
+      // phase 2: if an identical panel post was just created and its
+      // Telegram copy is already sent, resume from phase 2 only.
       if (!pendingPostId) {
-        setMsg("📤 در حال ارسال نسخه اصلی به تلگرام…");
+        try {
+          const h = await api("/api/posts");
+          const recent = (h.posts || []).find(p => p.text === text && p.file_name === selectedFile.name && (Date.now() - p.created_at) < 10 * 60 * 1000
+            && (p.deliveries || []).some(d => d.platform === "telegram" && d.status === "sent"));
+          if (recent) { pendingPostId = recent.id; setMsg("تلگرام ✅ (قبلاً فرستاده شده) — در حال ارسال نسخه کم‌حجم به بله/روبیکا/ایتا…"); }
+        } catch (e) {}
+      }
+      // D1 evidence (2026-12-08): the previous attempt left NO post row —
+      // phase 1 never completed. Two causes, both handled here:
+      // (1) original > 50 MB is rejected by the server before any post row
+      // is created, so phase 1 can never succeed for it; (2) a 30-50 MB
+      // upload from a phone can die mid-way. In both cases fall back to
+      // sending the small converted copy to ALL FOUR channels, so the post
+      // actually goes out instead of vanishing silently.
+      const originalTooBig = selectedFile.size > 50 * 1048576;
+      if (!pendingPostId && !originalTooBig) {
+        setMsg("📤 در حال آپلود نسخه اصلی به تلگرام…");
         const fd1 = new FormData();
         fd1.append("text", text);
         fd1.append("file", selectedFile);
         fd1.append("kind", fileKindOf(selectedFile));
         fd1.append("only", "telegram");
-        const j1 = await postPublishForm(fd1, "/api/publish");
-        pendingPostId = j1.post_id;
-        setMsg("تلگرام ✅ — در حال ارسال نسخه کم‌حجم به بله/روبیکا/ایتا…");
+        try {
+          const j1 = await xhrPostPublishForm(fd1, "/api/publish", (p) => setMsg(`📤 در حال آپلود نسخه اصلی به تلگرام… ${p}٪`));
+          pendingPostId = j1.post_id;
+          setMsg("تلگرام ✅ — در حال ارسال نسخه کم‌حجم به بله/روبیکا/ایتا…");
+        } catch (e1) {
+          // Phase 1 failed — but did it fail AFTER the server saved the
+          // post (lost response)? Check history before falling back, so we
+          // never duplicate Telegram: if a post with this text + file was
+          // just created, resume phase 2 instead.
+          let resumed = false;
+          try {
+            const h = await api("/api/posts");
+            const recent = (h.posts || []).find(p => p.text === text && p.file_name === selectedFile.name && (Date.now() - p.created_at) < 5 * 60 * 1000);
+            if (recent) { pendingPostId = recent.id; resumed = true; }
+          } catch (e) {}
+          if (!resumed) {
+            setMsg("⚠️ نسخه اصلی به تلگرام نرسید (" + e1.message + ") — نسخه کم‌حجم به هر ۴ کانال فرستاده می‌شود…");
+            const fdf = new FormData();
+            fdf.append("text", text);
+            fdf.append("file", convertedFile);
+            fdf.append("kind", fileKindOf(convertedFile));
+            const jf = await postPublishForm(fdf, "/api/publish");
+            setMsg("منتشر شد ✅ (نسخه کم‌حجم) — " + deliverySummary(jf.deliveries));
+            selectedFile = null; convertedFile = null;
+            document.getElementById("file").value = "";
+            document.getElementById("text").value = "";
+            setFileInfo("");
+            return;
+          }
+          setMsg("تلگرام ✅ — در حال ارسال نسخه کم‌حجم به بله/روبیکا/ایتا…");
+        }
+      } else if (originalTooBig && !pendingPostId) {
+        // Original can never be uploaded (server cap 50 MB): go straight to
+        // the converted copy for all four channels.
+        setMsg(`⚠️ فایل اصلی ${mb(selectedFile.size)} مگ است و بیشتر از سقف ۵۰ مگ است — نسخه کم‌حجم به هر ۴ کانال فرستاده می‌شود…`);
+        const fdf = new FormData();
+        fdf.append("text", text);
+        fdf.append("file", convertedFile);
+        fdf.append("kind", fileKindOf(convertedFile));
+        const jf = await postPublishForm(fdf, "/api/publish");
+        setMsg("منتشر شد ✅ (نسخه کم‌حجم) — " + deliverySummary(jf.deliveries));
+        selectedFile = null; convertedFile = null;
+        document.getElementById("file").value = "";
+        document.getElementById("text").value = "";
+        setFileInfo("");
+        return;
       } else {
         setMsg("در حال ارسال نسخه کم‌حجم به بله/روبیکا/ایتا… (تلگرام قبلاً فرستاده شده)");
       }

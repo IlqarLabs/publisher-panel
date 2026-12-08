@@ -55,34 +55,47 @@ async function telegramStyleSend(base: string, token: string, chatId: string, in
   const caption = cap ? input.text.slice(0, 1024) : input.text;
   const followUp = cap ? input.text.slice(1024) : null;
 
-  const form = new FormData();
-  form.append("chat_id", chatId);
-  if (input.buttons?.length) {
-    form.append("reply_markup", JSON.stringify({ inline_keyboard: input.buttons.map((b) => [{ text: b.text, url: b.url }]) }));
-  }
-  let method = "sendMessage";
-  if (input.kind === "text") {
-    form.append("text", input.text);
-  } else {
-    method = { photo: "sendPhoto", audio: "sendAudio", video: "sendVideo", document: "sendDocument" }[input.kind];
-    if (!input.file) return { ok: false, error: "فایل ضمیمه نشده است", retryable: false };
-    form.append({ photo: "photo", audio: "audio", video: "video", document: "document" }[input.kind],
-      new Blob([input.file.bytes], { type: input.file.mime }), input.file.name);
-    form.append("caption", caption);
-    if (input.kind === "audio") {
-      if (input.title) form.append("title", input.title);
-      if (input.performer) form.append("performer", input.performer);
-      if (input.duration) form.append("duration", String(input.duration));
-      if (input.thumb) form.append("thumb", new Blob([input.thumb], { type: "image/jpeg" }), "cover.jpg");
+  // The multipart form is built fresh per attempt (see below): a FormData
+  // body can be consumed by a failed fetch, so re-sending the same object
+  // on retry risks an empty body on the second attempt.
+  const buildForm = () => {
+    const form = new FormData();
+    form.append("chat_id", chatId);
+    if (input.buttons?.length) {
+      form.append("reply_markup", JSON.stringify({ inline_keyboard: input.buttons.map((b) => [{ text: b.text, url: b.url }]) }));
     }
+    if (input.kind === "text") {
+      form.append("text", input.text);
+    } else {
+      if (!input.file) throw new Error("nofile");
+      form.append({ photo: "photo", audio: "audio", video: "video", document: "document" }[input.kind],
+        new Blob([input.file.bytes], { type: input.file.mime }), input.file.name);
+      form.append("caption", caption);
+      if (input.kind === "audio") {
+        if (input.title) form.append("title", input.title);
+        if (input.performer) form.append("performer", input.performer);
+        if (input.duration) form.append("duration", String(input.duration));
+        if (input.thumb) form.append("thumb", new Blob([input.thumb], { type: "image/jpeg" }), "cover.jpg");
+      }
+    }
+    return form;
+  };
+  let method = "sendMessage";
+  if (input.kind !== "text") {
+    if (!input.file) return { ok: false, error: "فایل ضمیمه نشده است", retryable: false };
+    method = { photo: "sendPhoto", audio: "sendAudio", video: "sendVideo", document: "sendDocument" }[input.kind];
   }
   // A 20–50 MB file upload to Telegram/Bale routinely exceeds 30s, so a
-  // media send gets 60s per attempt (text stays at 30s). The old 30s cap
+  // media send gets 90s per attempt (text stays at 30s). The old 30s cap
   // made large composer uploads fail on every attempt.
-  const timeoutMs = input.file ? 60_000 : 30_000;
+  // BUG FIX (2026-12-08): Bale video sends failed 5/5 in D1 with the
+  // generic "ارسال ناموفق بود", which hid the real cause. The last
+  // attempt's real status/description is now returned instead.
+  const timeoutMs = input.file ? 90_000 : 30_000;
+  let lastError = "";
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const { status, json } = await fetchJson(`${base}/bot${token}/${method}`, { method: "POST", body: form }, timeoutMs);
+      const { status, json } = await fetchJson(`${base}/bot${token}/${method}`, { method: "POST", body: buildForm() }, timeoutMs);
       if (json?.ok) {
         const id = String(json.result?.message_id ?? "");
         if (followUp) {
@@ -93,15 +106,17 @@ async function telegramStyleSend(base: string, token: string, chatId: string, in
         }
         return { ok: true, externalId: id };
       }
+      lastError = json?.description ? `خطای ${status}: ${json.description}` : `خطای ${status}`;
       const retryable = status >= 500 || status === 429;
-      if (!retryable) return { ok: false, error: json?.description ?? `خطای ${status}`, retryable: false };
+      if (!retryable) return { ok: false, error: lastError, retryable: false };
       await sleep(1000 * (attempt + 1));
     } catch (e) {
-      if (attempt === 2) return { ok: false, error: "ارتباط با سرور پیام‌رسان برقرار نشد یا مهلتش تمام شد؛ دوباره تلاش کنید.", retryable: true };
+      lastError = "ارتباط با سرور پیام‌رسان برقرار نشد یا مهلتش تمام شد؛ دوباره تلاش کنید.";
+      if (attempt === 2) return { ok: false, error: lastError, retryable: true };
       await sleep(1000 * (attempt + 1));
     }
   }
-  return { ok: false, error: "ارسال ناموفق بود", retryable: true };
+  return { ok: false, error: lastError || "ارسال ناموفق بود", retryable: true };
 }
 
 /** Rubika send. sendFile caption field is `text` (NOT `caption`). */
@@ -112,34 +127,57 @@ async function rubikaSend(token: string, chatId: string, input: SendInput): Prom
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ chat_id: chatId, text: input.text }),
     }, 20_000);
-    return json?.data ? { ok: true, externalId: String(json.data.message_id ?? "") } : { ok: false, error: "روبیکا خطا داد", retryable: false };
+    if (json?.data) return { ok: true, externalId: String(json.data.message_id ?? "") };
+    return { ok: false, error: json?.status ? `روبیکا: ${json.status}` : "روبیکا خطا داد", retryable: false };
   }
   if (!input.file) return { ok: false, error: "فایل ضمیمه نشده است", retryable: false };
   // 1) request upload address, 2) upload bytes, 3) sendFile — fresh URL per attempt, max 3.
-  const methodByKind = { photo: "sendImage", audio: "sendMusic", video: "sendVideo", document: "sendFile" } as const;
-  const fileField = { photo: "image", audio: "music", video: "video", document: "file" } as const;
+  // BUG FIX (2026-12-08): the old code called requestSendFile with
+  // {file_name, mime, size} and uploaded with PUT + raw bytes. The official
+  // docs (rubika.ir/botapi/methods) say requestSendFile takes ONLY
+  // {type: "Image"|"Video"|"Music"|"File"|"Voice"|"Gif"} — any other params
+  // return {"status":"INVALID_INPUT"} with no data, so EVERY Rubika file
+  // send failed with "روبیکا آدرس آپلود نداد" (6/6 file deliveries in D1).
+  // The upload itself is a multipart POST with field `file`, and the
+  // response carries file_id. Video must be MP4.
+  // FULL-AUDIT FIX (2026-12-08): the 388f500 fix only fixed step 1 — step 3
+  // still called sendImage/sendVideo/sendMusic, which DO NOT EXIST in the
+  // official docs at all (the methods page lists only sendFile, with
+  // {chat_id, file_id, text}). The old Muse panel proved sendFile works
+  // for photo AND video (live deliveries 2026-12-06). So every file kind
+  // now goes through sendFile with {chat_id, file_id, text}.
+  const typeByKind = { photo: "Image", audio: "Music", video: "Video", document: "File" } as const;
+  let lastDetail = "";
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const up = await fetchJson(`${base}/requestSendFile`, {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ file_name: input.file.name, mime: input.file.mime, size: input.file.bytes.length }),
+        body: JSON.stringify({ type: typeByKind[input.kind] }),
       }, 30_000);
-      const uploadUrl = up.json?.data?.upload_url ?? up.json?.data?.url;
-      const fileId = up.json?.data?.file_id ?? up.json?.data?.id;
-      if (!uploadUrl || !fileId) return { ok: false, error: "روبیکا آدرس آپلود نداد", retryable: true };
-      const upRes = await fetch(uploadUrl, { method: "PUT", body: input.file.bytes, headers: { "content-type": input.file.mime } });
-      if (!upRes.ok) continue;
-      const send = await fetchJson(`${base}/${methodByKind[input.kind]}`, {
+      const uploadUrl = up.json?.data?.upload_url ?? up.json?.data?.url ?? up.json?.upload_url;
+      if (!uploadUrl) {
+        lastDetail = up.json?.status ? `روبیکا: ${up.json.status}` : "روبیکا آدرس آپلود نداد";
+        if (up.json?.status === "INVALID_INPUT") return { ok: false, error: "روبیکا ورودی را نپذیرفت (INVALID_INPUT) — نوع فایل پشتیبانی نمی‌شود", retryable: false };
+        await sleep(1000 * (attempt + 1));
+        continue;
+      }
+      const fd = new FormData();
+      fd.append("file", new Blob([input.file.bytes], { type: input.file.mime }), input.file.name);
+      const upRes = await fetchJson(uploadUrl, { method: "POST", body: fd }, 60_000);
+      const fileId = upRes.json?.data?.file_id ?? upRes.json?.file_id ?? upRes.json?.data?.id;
+      if (!fileId) { lastDetail = "روبیکا بعد از آپلود شناسه فایل نداد"; await sleep(1000 * (attempt + 1)); continue; }
+      const send = await fetchJson(`${base}/sendFile`, {
         method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ chat_id: chatId, [fileField[input.kind]]: fileId, text: input.text.slice(0, 1024) }),
+        body: JSON.stringify({ chat_id: chatId, file_id: fileId, text: input.text.slice(0, 1024) }),
       }, 30_000);
       if (send.json?.data) return { ok: true, externalId: String(send.json.data.message_id ?? "") };
       const msg = JSON.stringify(send.json ?? {});
       if (msg.includes("INVALID_INPUT")) return { ok: false, error: "روبیکا ورودی را نپذیرفت (INVALID_INPUT)", retryable: false };
-    } catch { /* retry with a fresh upload URL */ }
+      lastDetail = send.json?.status ? `روبیکا: ${send.json.status}` : "روبیکا پیام را ثبت نکرد";
+    } catch { lastDetail = "ارتباط با روبیکا برقرار نشد"; }
     await sleep(1000 * (attempt + 1));
   }
-  return { ok: false, error: "روبیکا در دسترس نبود؛ دوباره تلاش کنید.", retryable: true };
+  return { ok: false, error: lastDetail || "روبیکا در دسترس نبود؛ دوباره تلاش کنید.", retryable: true };
 }
 
 /** Eitaa via EitaaYar — send-only. No sendAudio, no title/performer params.
@@ -165,7 +203,7 @@ export async function eitaaSend(apiUrl: string, token: string, channelId: string
       form.append("text", input.text);
       if (!isText && input.file) form.append("file", new Blob([input.file.bytes], { type: input.file.mime }), input.file.name);
       const { status, json } = await fetchJson(`${endpoint}/${token}/${method}`, { method: "POST", body: form },
-        isText ? 20_000 : 60_000);
+        isText ? 20_000 : 90_000);
       if (json?.ok || json?.status === "ok") return { ok: true };
       if (status >= 500) { await sleep(1000 * (attempt + 1)); continue; }
       // EitaaYar error shape is Telegram-like: {ok:false, error_code, description}.

@@ -176,10 +176,16 @@ async function deliver(env: Env, userId: string, post: any, files: { kind: strin
     const linkFinder = String(ch.link_finder_url || settings[`${platform}_link_finder_url`] || "");
     const audioCredit = kind === "audio" && meta.artist && meta.title ? `🎵 ${meta.artist} - ${meta.title}` : undefined;
     // Converted variant (if any) goes to Iranian platforms; Telegram always
-    // gets the original file untouched.
-    const sendFile = (file && platform !== "telegram" && variant) ? { ...variant } : file ? {
-      ...file,
-      name: platform === "eitaa" && kind === "audio" ? eitaaAudioName(meta, file.name) : (kind === "audio" ? canonicalName : file.name),
+    // gets the original file untouched. BUG FIX (2026-12-08): the old
+    // condition required `file` to be present, so /api/publish-variant —
+    // which calls deliver() with files=[] and only the variant — always
+    // computed sendFile=undefined and every Iranian send failed with
+    // "فایل ضمیمه نشده است". The variant must win whenever it exists,
+    // even when the original file is absent.
+    const baseFile = (platform !== "telegram" && variant) ? variant : file;
+    const sendFile = baseFile ? {
+      ...baseFile,
+      name: platform === "eitaa" && kind === "audio" ? eitaaAudioName(meta, baseFile.name) : (kind === "audio" ? canonicalName : baseFile.name),
     } : undefined;
     const { text, buttons } = buildPlatformText({
       platform, text: post.text, footerLink: footer.link, footerHandle: footer.handle,
@@ -361,8 +367,11 @@ export default {
         fileName = body.file_name ?? null;
       }
       const postId = uid();
-      await env.DB.prepare("INSERT INTO posts (id, user_id, source, text, kind, file_name, status, created_at) VALUES (?,?,?,?,?,?, 'published', ?)")
-        .bind(postId, userId, "panel", text, kind, fileName, Date.now()).run();
+      // Record sizes (original + variant) so a future failure can be
+      // diagnosed from D1 alone — 2026-12-08 had to guess the variant's
+      // format/size because nothing was recorded.
+      await env.DB.prepare("INSERT INTO posts (id, user_id, source, text, kind, file_name, file_size, status, created_at) VALUES (?,?,?,?,?,?,?, 'published', ?)")
+        .bind(postId, userId, "panel", text, kind, fileName, files[0] ? files[0].bytes.length : null, Date.now()).run();
       await deliver(env, userId, { id: postId, text, kind, file_name: fileName }, files, only, variant);
       const { results: dels } = await env.DB.prepare("SELECT platform, status, error FROM deliveries WHERE post_id = ?").bind(postId).all();
       return json({ ok: true, post_id: postId, deliveries: dels ?? [] });
@@ -479,6 +488,33 @@ export default {
         const groupsSeenThisPoll = new Set<string>();
         const forwardedSet = new Set<number>(forwarded);
 
+        // Self-loop guard (D1 2026-12-08: message 6709 was the panel's own
+        // Telegram copy of a panel post, re-forwarded by the poll to
+        // Bale/Rubika/Eitaa — duplicates when the file is small, failed
+        // rows when it is >20 MB). Fingerprint: the panel appends the
+        // channel footer link to every Telegram copy, so strip footer
+        // links/handles from the caption and compare the remainder + kind
+        // + file name with panel posts from the last 60 minutes.
+        const pollChannels = await getChannels(env, userId);
+        const footerBits = [...new Set([...pollChannels.map((c: any) => c.channel_link).filter(Boolean),
+          "https://t.me/spiritual_mind", "https://ble.ir/spiritual_mind1",
+          "https://rubika.ir/spiritual_mind", "https://eitaa.com/spiritual_mind1",
+          "@spiritual_mind", "@spiritual_mind1"])];
+        const { results: recentPanel } = await env.DB.prepare(
+          "SELECT text, kind, file_name FROM posts WHERE user_id = ? AND source = 'panel' AND created_at > ? ORDER BY created_at DESC LIMIT 20")
+          .bind(userId, Date.now() - 60 * 60 * 1000).all();
+        const panelPosts = (recentPanel ?? []) as any[];
+        const ownGroups = new Set<string>();
+        const stripFooter = (t: string) => { let s = t ?? ""; for (const b of footerBits) s = s.split(b).join(""); return s.trim(); };
+        const isOwnCopy = (n: NormalizedPost) => {
+          if (n.groupId && ownGroups.has(n.groupId)) return true;
+          const stripped = stripFooter(n.text);
+          const hit = panelPosts.some((p) => (p.text ?? "").trim() === stripped && p.kind === (n.media?.kind ?? "text")
+            && ((n.media?.fileName ?? null) === (p.file_name ?? null) || n.media?.kind === "photo"));
+          if (hit && n.groupId) ownGroups.add(n.groupId);
+          return hit;
+        };
+
         // Forward one single post (text or one file) — the pre-album behaviour.
         const forwardSingle = async (norm: NormalizedPost): Promise<void> => {
           const media = norm.media;
@@ -555,6 +591,7 @@ export default {
           const post = upd.channel_post;
           if (!post || forwardedSet.has(post.message_id)) continue;
           const norm = normalizeChannelPost(post, upd.update_id);
+          if (isOwnCopy(norm)) { forwarded.push(post.message_id); forwardedSet.add(post.message_id); continue; }
           if (norm.groupId) {
             groupsSeenThisPoll.add(norm.groupId);
             const existing = queue.find((e): e is Extract<PendingEntry, { type: "group" }> => e.type === "group" && e.groupId === norm.groupId);
