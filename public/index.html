@@ -59,7 +59,7 @@
       <button onclick="publish()">🚀 انتشار همزمان در ۴ کانال</button>
       <button class="ghost" onclick="loadPosts()">🔄 تازه‌سازی تاریخچه</button>
     </div>
-    <p class="muted">فایل همراه با انتشار مستقیم فوروارد می‌شود و جایی ذخیره نمی‌شود (بدون R2). فایل‌های بزرگ برای بله/روبیکا/ایتا کم‌حجم می‌شوند؛ کاور، نام اثر و نام هنرمند حفظ می‌شود. نسخه اصلی به تلگرام می‌رود.</p>
+    <p class="muted">فایل همراه با انتشار مستقیم فوروارد می‌شود و جایی ذخیره نمی‌شود (بدون R2). اگر حجم فایل از هدف فشرده‌سازی (پیش‌فرض ۱۹ مگ) بیشتر باشد، <b>همین‌جا در مرورگر شما</b> تبدیل می‌شود: عکس کوچک‌تر می‌شود، ویدیو ۸۵۴×۴۸۰ با کیفیت حفظ‌شده، صوت MP3 با ۱۲۸k و تگ‌هایش. نسخه اصلی به تلگرام می‌رود و نسخه کم‌حجم به بله/روبیکا/ایتا. فایل‌های کوچک بدون تبدیل و بدون معطلی فرستاده می‌شوند.</p>
   </div>
 
   <div class="card" id="channelsCard">
@@ -362,23 +362,162 @@ async function loadPosts() {
     return `<div class="post"><div>${(p.text||"").slice(0,200)}</div><div class="muted">${p.file_name||""} ${p.missing_files && p.missing_files!=="[]" ? "⚠️ فایل ناقص" : ""}</div><div>${(p.deliveries||[]).map(d=>`<span class="badge ${d.status}">${d.platform}: ${d.status==="sent"?"رسید":"ناموفق"}${d.error ? " — " + esc(d.error) : ""}</span>`).join(" ")}</div>${retryBtn}</div>`;
   }).join("") || '<p class="muted">پستی نیست.</p>';
 }
+// --- Browser-side conversion (Workers has no ffmpeg) ---
+// When a selected file is over the compression target (default 19 MB) it is
+// converted IN THE BROWSER before upload: the original is still sent to
+// Telegram, the converted copy (file_ir) goes to Bale/Rubika/Eitaa.
+// Small files (<= target) pass through untouched — no conversion delay.
+// If conversion fails, the original is sent as before (Telegram only for
+// oversize files) and a clear Persian message explains why — never a
+// silently broken file.
 let selectedFile = null;
-document.getElementById("file").addEventListener("change", (e) => {
-  const f = e.target.files[0]; if (!f) { selectedFile = null; return; }
-  selectedFile = f;
-  document.getElementById("fileInfo").textContent = `📎 ${f.name} — ${(f.size/1048576).toFixed(1)} مگابایت (همراه با انتشار فرستاده می‌شود، ذخیره نمی‌شود)`;
+let convertedFile = null;   // smaller browser-converted copy, or null
+let converting = false;
+function targetMb() { const el = document.getElementById("compressTarget"); return Number(el ? el.value : 19) || 19; }
+function mb(n) { return (n / 1048576).toFixed(1); }
+function setFileInfo(t) { document.getElementById("fileInfo").textContent = t; }
+function loadScript(src) {
+  return new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => rej(new Error("load")); document.head.appendChild(s); });
+}
+let ffmpegPromise = null;
+async function loadFfmpeg() {
+  if (ffmpegPromise) return ffmpegPromise;
+  ffmpegPromise = (async () => {
+    // ffmpeg.wasm 0.12 single-thread core — works without cross-origin
+    // isolation (no SharedArrayBuffer needed). Loaded on demand only when
+    // a big video/audio file is actually selected.
+    if (!window.FFmpeg) await loadScript("https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.min.js");
+    const ff = window.FFmpeg.createFFmpeg({ log: false, corePath: "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js" });
+    await ff.load();
+    return ff;
+  })();
+  ffmpegPromise.catch(() => { ffmpegPromise = null; });
+  return ffmpegPromise;
+}
+async function convertWithFfmpeg(file, kind) {
+  const ff = await loadFfmpeg();
+  const ext = (file.name.split(".").pop() || "").toLowerCase();
+  const inName = "in." + (ext || (kind === "video" ? "mp4" : "mp3"));
+  const outName = kind === "video" ? "out.mp4" : "out.mp3";
+  ff.FS("writeFile", inName, await window.FFmpeg.fetchFile(file));
+  const args = kind === "video"
+    ? ["-i", inName, "-vf", "scale=854:-2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", outName]
+    : ["-i", inName, "-map", "0:a", "-map_metadata", "0", "-c:a", "libmp3lame", "-b:a", "128k", "-id3v2_version", "3", "-write_id3v2", "1", outName];
+  try { await ff.run(...args); }
+  catch (e) {
+    // Attached cover streams can break MP3 output — retry audio-only.
+    if (kind !== "audio") throw e;
+    await ff.run("-i", inName, "-map", "0:a", "-c:a", "libmp3lame", "-b:a", "128k", "-id3v2_version", "3", outName);
+  }
+  const data = ff.FS("readFile", outName);
+  try { ff.FS("unlink", inName); ff.FS("unlink", outName); } catch (e) {}
+  const mime = kind === "video" ? "video/mp4" : "audio/mpeg";
+  const name = kind === "video" ? file.name.replace(/\.[^.]+$/, ".mp4") : file.name.replace(/\.[^.]+$/i, ".mp3");
+  return new File([data], name, { type: mime });
+}
+// Native fallback for video when ffmpeg.wasm cannot load (e.g. CDN blocked):
+// re-encode with MediaRecorder at ~1.2 Mbps video / 96k audio. Output is
+// MP4 on browsers that support it, otherwise WebM.
+async function convertVideoFallback(file) {
+  const url = URL.createObjectURL(file);
+  const video = document.createElement("video");
+  video.src = url; video.playsInline = true; video.volume = 0.01;
+  await new Promise((res, rej) => { video.onloadedmetadata = res; video.onerror = () => rej(new Error("video")); });
+  await video.play().catch(() => {});
+  const stream = video.captureStream ? video.captureStream() : null;
+  if (!stream) throw new Error("captureStream");
+  const mime = ["video/mp4;codecs=avc1,mp4a", "video/mp4", "video/webm;codecs=vp9,opus", "video/webm"].find(m => { try { return MediaRecorder.isTypeSupported(m); } catch (e) { return false; } }) || "";
+  const rec = new MediaRecorder(stream, { mimeType: mime || undefined, videoBitsPerSecond: 1200000, audioBitsPerSecond: 96000 });
+  const chunks = [];
+  rec.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  const done = new Promise(res => { rec.onstop = res; });
+  rec.start(500);
+  await new Promise(res => { video.onended = res; setTimeout(res, (video.duration || 60) * 1000 + 3000); });
+  if (rec.state !== "inactive") rec.stop();
+  await done;
+  video.pause(); URL.revokeObjectURL(url);
+  const type = (mime.split(";")[0] || "video/webm");
+  const blob = new Blob(chunks, { type });
+  const name = type.includes("mp4") ? file.name.replace(/\.[^.]+$/, ".mp4") : file.name.replace(/\.[^.]+$/, ".webm");
+  return new File([blob], name, { type });
+}
+// Photos: native canvas resize, no CDN needed. Max 2560px, JPEG q0.85
+// (then q0.7 if still over target). EXIF orientation honoured where the
+// browser supports it.
+async function convertPhoto(file) {
+  let bmp;
+  try { bmp = await createImageBitmap(file, { imageOrientation: "from-image" }); }
+  catch (e) {
+    bmp = await new Promise((res, rej) => { const img = new Image(); img.onload = () => res(img); img.onerror = rej; img.src = URL.createObjectURL(file); });
+  }
+  const maxSide = 2560;
+  const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+  const w = Math.max(1, Math.round(bmp.width * scale)), h = Math.max(1, Math.round(bmp.height * scale));
+  const canvas = document.createElement("canvas"); canvas.width = w; canvas.height = h;
+  canvas.getContext("2d").drawImage(bmp, 0, 0, w, h);
+  const target = targetMb() * 1048576;
+  let last = null;
+  for (const q of [0.85, 0.7, 0.55]) {
+    const blob = await new Promise(res => canvas.toBlob(res, "image/jpeg", q));
+    if (!blob) break;
+    last = blob;
+    if (blob.size <= target) break;
+  }
+  const name = file.name.replace(/\.(png|webp|heic|heif|bmp|gif)$/i, ".jpg");
+  return new File([last], name, { type: "image/jpeg" });
+}
+document.getElementById("file").addEventListener("change", async (e) => {
+  const f = e.target.files[0];
+  selectedFile = f || null; convertedFile = null;
+  if (!f) { setFileInfo(""); return; }
+  const t = targetMb();
+  if (f.size <= t * 1048576) {
+    setFileInfo(`📎 ${f.name} — ${mb(f.size)} مگابایت (همراه با انتشار فرستاده می‌شود، ذخیره نمی‌شود)`);
+    return;
+  }
+  const kind = f.type.startsWith("image/") ? "photo" : f.type.startsWith("audio/") ? "audio" : f.type.startsWith("video/") ? "video" : "document";
+  if (kind === "document") {
+    setFileInfo(`📎 ${f.name} — ${mb(f.size)} مگابایت — سندها تبدیل نمی‌شوند؛ نسخه اصلی فقط به تلگرام می‌رود و در بله/روبیکا/ایتا ممکن است ناموفق شود.`);
+    return;
+  }
+  converting = true;
+  setFileInfo(`🔄 در حال تبدیل ${f.name} (${mb(f.size)} مگ) به نسخه کم‌حجم زیر ${t} مگ… صبر کنید — ویدیوی چنددقیقه‌ای ممکن است چند دقیقه طول بکشد.`);
+  try {
+    let out = null;
+    if (kind === "photo") out = await convertPhoto(f);
+    else {
+      try { out = await convertWithFfmpeg(f, kind); }
+      catch (err) {
+        if (kind === "video") { setFileInfo("⚠️ تبدیل اصلی نشد — در حال تلاش با روش جایگزین…"); out = await convertVideoFallback(f); }
+        else throw err;
+      }
+    }
+    if (out && out.size < f.size) {
+      convertedFile = out;
+      setFileInfo(`✅ تبدیل شد: ${f.name} — ${mb(f.size)} مگ ← ${mb(out.size)} مگ. نسخه اصلی به تلگرام می‌رود، نسخه کم‌حجم به بله/روبیکا/ایتا.`);
+    } else if (out) {
+      convertedFile = null;
+      setFileInfo(`⚠️ تبدیل انجام شد ولی حجم کم نشد (${mb(out.size)} مگ) — فایل اصلی فرستاده می‌شود؛ در بله/روبیکا/ایتا ممکن است ناموفق شود.`);
+    }
+  } catch (err) {
+    convertedFile = null;
+    setFileInfo(`❌ تبدیل این فایل در مرورگر نشد (${kind === "audio" ? "صدا" : kind === "video" ? "ویدیو" : "عکس"}) — فایل اصلی فقط به تلگرام می‌رود؛ برای بله/روبیکا/ایتا اول با ffmpeg کم‌حجمش کنید یا اینترنت را چک کنید (تبدیل ویدیو/صدا به اینترنت نیاز دارد).`);
+  } finally { converting = false; }
 });
 async function publish() {
+  if (converting) { alert("صبر کنید تبدیل فایل تمام شود…"); return; }
   const fd = new FormData();
   fd.append("text", document.getElementById("text").value);
   if (selectedFile) {
     fd.append("file", selectedFile);
     fd.append("kind", selectedFile.type.startsWith("image/") ? "photo" : selectedFile.type.startsWith("audio/") ? "audio" : selectedFile.type.startsWith("video/") ? "video" : "document");
+    // Converted smaller copy for Bale/Rubika/Eitaa (Telegram gets original).
+    if (convertedFile) fd.append("file_ir", convertedFile);
   }
   const r = await fetch("/api/publish", { method:"POST", body: fd });
   const j = await r.json();
   alert(j.ok ? "منتشر شد ✅" : ("❌ " + (j.error||"خطا")));
-  selectedFile = null; document.getElementById("file").value = ""; document.getElementById("fileInfo").textContent = ""; loadPosts();
+  selectedFile = null; convertedFile = null; document.getElementById("file").value = ""; document.getElementById("fileInfo").textContent = ""; loadPosts();
 }
 loadMe(); loadChannels(); loadPosts(); loadSmart();
 </script>

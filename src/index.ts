@@ -140,8 +140,11 @@ async function deliverAlbum(env: Env, userId: string, post: any, files: { kind: 
 
 /** Deliver one post to all enabled targets; records a delivery row per platform.
  *  `only` restricts delivery to given platforms (used by /api/retry so a
- *  failed Eitaa copy can be re-sent without duplicating Telegram/Bale/Rubika). */
-async function deliver(env: Env, userId: string, post: any, files: { kind: string; bytes: Uint8Array; name: string; mime: string }[], only?: Platform[]): Promise<void> {
+ *  failed Eitaa copy can be re-sent without duplicating Telegram/Bale/Rubika).
+ *  `variant` is the browser-converted (smaller) copy of the file: Telegram
+ *  always gets the original, Bale/Rubika/Eitaa get the variant when present,
+ *  so a converted file is never judged by the original's size. */
+async function deliver(env: Env, userId: string, post: any, files: { kind: string; bytes: Uint8Array; name: string; mime: string }[], only?: Platform[], variant?: { kind: string; bytes: Uint8Array; name: string; mime: string }): Promise<void> {
   if (files.length > 1) { await deliverAlbum(env, userId, post, files); return; }
   const channels = await getChannels(env, userId);
   const settings = await getSettings(env, userId);
@@ -168,9 +171,9 @@ async function deliver(env: Env, userId: string, post: any, files: { kind: strin
     const footer = footerFor(channels, platform);
     const linkFinder = String(ch.link_finder_url || settings[`${platform}_link_finder_url`] || "");
     const audioCredit = kind === "audio" && meta.artist && meta.title ? `🎵 ${meta.artist} - ${meta.title}` : undefined;
-    // Eitaa upload name is "اثر - هنرمند" (Eitaa drops the first word of the
-    // artist from a "هنرمند - اثر" name — verified 2026-12-07).
-    const sendFile = file ? {
+    // Converted variant (if any) goes to Iranian platforms; Telegram always
+    // gets the original file untouched.
+    const sendFile = (file && platform !== "telegram" && variant) ? { ...variant } : file ? {
       ...file,
       name: platform === "eitaa" && kind === "audio" ? eitaaAudioName(meta, file.name) : (kind === "audio" ? canonicalName : file.name),
     } : undefined;
@@ -184,9 +187,11 @@ async function deliver(env: Env, userId: string, post: any, files: { kind: strin
     };
     // Compression policy: original to Telegram; oversize files for Iranian
     // platforms need the ffmpeg step (see media.ts) — never send caption-only.
-    if (file && platform !== "telegram" && compressionPlan(kind, file.bytes.length, targetMb).action === "transcode_needed") {
+    // Judged on the file actually being sent (the converted variant, if any),
+    // not on the original — a browser-converted file passes this check.
+    if (sendFile && platform !== "telegram" && compressionPlan(kind, sendFile.bytes.length, targetMb).action === "transcode_needed") {
       await env.DB.prepare("INSERT OR REPLACE INTO deliveries (id, post_id, platform, status, error, attempts, updated_at) VALUES (?,?,?,?,?,?,?)")
-        .bind(uid(), post.id, platform, "failed", `فایل بزرگ است و نیاز به فشرده‌سازی دارد (${(file.bytes.length / 1048576).toFixed(1)} مگابایت) — از مرحلهٔ ffmpeg استفاده کنید.`, 0, Date.now()).run();
+        .bind(uid(), post.id, platform, "failed", `فایل بزرگ است و نیاز به فشرده‌سازی دارد (${(sendFile.bytes.length / 1048576).toFixed(1)} مگابایت) — از مرحلهٔ ffmpeg استفاده کنید.`, 0, Date.now()).run();
       continue;
     }
     const res = await sendToPlatform(platform, { token, chatId: String(ch.address), eitaaApiUrl: env.EITAAYAR_API_URL }, input);
@@ -318,6 +323,7 @@ export default {
       let kind = "text";
       let fileName: string | null = null;
       const files: { kind: string; bytes: Uint8Array; name: string; mime: string }[] = [];
+      let variant: { kind: string; bytes: Uint8Array; name: string; mime: string } | undefined;
       if (contentType.includes("multipart/form-data")) {
         const form = await req.formData();
         text = String(form.get("text") ?? "");
@@ -330,6 +336,12 @@ export default {
         } else {
           kind = String(form.get("kind") ?? "text") || "text";
         }
+        // Browser-converted smaller copy (same kind/name): Telegram gets the
+        // original above; Bale/Rubika/Eitaa get this variant (see deliver()).
+        const fv = form.get("file_ir") as File | null;
+        if (fv && fv.size > 0 && files.length === 1) {
+          variant = { kind, bytes: new Uint8Array(await fv.arrayBuffer()), name: f?.name ?? fv.name, mime: fv.type || files[0].mime };
+        }
       } else {
         const body = await req.json() as any;
         if (body.file_key) return json({ ok: false, error: "فایل ذخیره‌شده پشتیبانی نمی‌شود — فایل را همراه با انتشار بفرستید (multipart)." }, 400);
@@ -340,7 +352,7 @@ export default {
       const postId = uid();
       await env.DB.prepare("INSERT INTO posts (id, user_id, source, text, kind, file_name, status, created_at) VALUES (?,?,?,?,?,?, 'published', ?)")
         .bind(postId, userId, "panel", text, kind, fileName, Date.now()).run();
-      await deliver(env, userId, { id: postId, text, kind, file_name: fileName }, files);
+      await deliver(env, userId, { id: postId, text, kind, file_name: fileName }, files, undefined, variant);
       return json({ ok: true, post_id: postId });
     }
 
