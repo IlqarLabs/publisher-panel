@@ -14,17 +14,12 @@ compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
 
 # --- D1 ---
-# The user's account already has a D1 database named "ilqar" (seen in the
-# dashboard Recents, 2026-12-07). Reuse it if it is empty / for this project:
-#   npx wrangler d1 list
-#   npx wrangler d1 execute ilqar --file=./migrations/0001_init.sql
-# If it is already used by something else, create a dedicated one instead:
-#   npx wrangler d1 create publisher-panel
-# and replace database_id below with the new id.
+# Fresh database under the new Cloudflare account (Rashidiilqar23, 2026-12-10).
+# Previous account (javad) used database_id d67a2996-1bd0-4dfd-b7f8-6b3f40e66058.
 [[d1_databases]]
 binding = "DB"
 database_name = "ilqar"
-database_id = "d67a2996-1bd0-4dfd-b7f8-6b3f40e66058"
+database_id = "e712306a-55a6-4071-988d-f4f95642189f"
 
 # --- Static frontend (Workers Static Assets — replaces the old R2 hosting) ---
 # public/index.html is served as the panel at /. No R2 bucket is needed.
@@ -48,5 +43,6 @@ crons = ["* * * * *"]
 # SESSION_SECRET   — signs login cookies (random 32+ bytes)
 # TOKEN_KEY        — AES-GCM key (base64, 32 bytes) that encrypts per-user
 #                    bot tokens at rest in D1. Rotate = re-enter tokens.
-# ADMIN_EMAIL      — javad.rashidi.1995@gmail.com (single-owner v1 account)
-# EITAAYAR_API_URL — default https://eitaayar.ir/api (override if it moves)
+# ADMIN_EMAIL is a plain variable (panel owner login, not a Cloudflare login).
+[vars]
+ADMIN_EMAIL = "javad.rashidi.1995@gmail.com"
