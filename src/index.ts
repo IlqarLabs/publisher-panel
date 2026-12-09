@@ -14,7 +14,7 @@ import { decryptToken, encryptToken, hashPassword, importTokenKey, newSalt, sign
 import { buildPlatformText, type WatchButton } from "./lib/buttons";
 import { canonicalAudioName, compressionPlan, eitaaAudioName, parseId3, rebuildId3v23, DEFAULT_TARGET_MB, MAX_UPLOAD_MB } from "./lib/media";
 import { downloadTelegramFile, downloadTimeoutMs, isOversizeForTelegramDownload, normalizeChannelPost, type NormalizedPost, type PendingEntry, type TelegramUpdate } from "./lib/smart";
-import { deletePlatformMessage, editPlatformMessage, editTelegramButtons, sendMediaGroup, sendToPlatform, testConnection, type MediaKind, type Platform, type SendInput } from "./lib/platforms";
+import { deletePlatformMessage, discoverRubikaChannels, editPlatformMessage, editTelegramButtons, isRubikaGuid, saveRubikaAddress, sendMediaGroup, sendToPlatform, testConnection, type MediaKind, type Platform, type SendInput } from "./lib/platforms";
 
 export interface Env {
   DB: D1Database;
@@ -403,6 +403,51 @@ export default {
         : await getToken(env, userId, platform);
       if (!token) return json({ ok: false, error: "اول توکن را وارد و «ذخیره» را بزنید، بعد «تست اتصال»" }, 400);
       return json(await testConnection(platform, token, env.EITAAYAR_API_URL));
+    }
+
+    // --- Rubika channel-GUID auto-discovery (original panel parity:
+    // action fetchRubikaChannelId). Owner-only. Two modes:
+    //  * { chatId } — the user picked one candidate from the list; save it.
+    //  * { token? } — discover from getUpdates; a body token is used as-is
+    //    (the frontend saves the form first when possible, like
+    //    test-connection), otherwise the stored token is used. Exactly one
+    //    candidate is saved automatically; several are returned for the
+    //    user to pick. The GUID is stored as the Rubika channel `address`.
+    if (path === "/api/rubika-discover" && req.method === "POST") {
+      if (ownerOnly) return json({ ok: false, error: "فقط مالک" }, 403);
+      const body = await req.json() as any;
+      if (typeof body?.chatId === "string" && body.chatId.trim()) {
+        const chatId = body.chatId.trim();
+        if (!isRubikaGuid(chatId)) return json({ ok: false, error: "شناسهٔ کانال روبیکا معتبر نیست — باید با c شروع شود." }, 400);
+        await saveRubikaAddress(env.DB, userId, chatId);
+        return json({ ok: true, message: "شناسهٔ کانال ذخیره شد.", chatId, candidates: [{ chatId, title: "" }] });
+      }
+      const token = (typeof body?.token === "string" && body.token.trim())
+        ? body.token.trim()
+        : await getToken(env, userId, "rubika");
+      if (!token) {
+        return json({
+          ok: false,
+          message: "توکن ربات وارد نشده است — توکن ربات روبیکا را در کادر «توکن ربات» همین بخش بنویسید و بعد این دکمه را بزنید (دکمه، فرم را اول ذخیره می‌کند).",
+          chatId: "", candidates: [],
+        });
+      }
+      const found = await discoverRubikaChannels(token);
+      if (!found.ok) return json({ ok: false, message: found.message, chatId: "", candidates: [] });
+      if (found.candidates.length === 1) {
+        const only = found.candidates[0];
+        await saveRubikaAddress(env.DB, userId, only.chatId);
+        return json({
+          ok: true,
+          message: `شناسهٔ کانال پیدا و ذخیره شد${only.title ? ` — کانال «${only.title}»` : ""}. حالا «تست اتصال» را بزنید.`,
+          chatId: only.chatId, candidates: found.candidates,
+        });
+      }
+      return json({
+        ok: true,
+        message: "ربات در چند کانال رویداد دارد؛ کانال درست را از فهرست زیر انتخاب کنید تا شناسه‌اش ذخیره شود.",
+        chatId: "", candidates: found.candidates,
+      });
     }
 
     // --- Upload: REMOVED in the no-R2 version. Files are sent together with

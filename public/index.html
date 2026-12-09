@@ -86,7 +86,7 @@
 
   <div class="card" id="channelsCard">
     <h2>⚙️ تنظیمات کانال‌ها</h2>
-    <p class="muted">برای هر کانال توکن و آدرس را وارد کنید و «ذخیره» را بزنید — «تست اتصال» هم خودش اول توکن را ذخیره می‌کند، پس لازم نیست جدا «ذخیره» را بزنید. توکن‌ها فقط در همین پنل وارد می‌شوند و رمزنگاری‌شده در D1 ذخیره می‌شوند؛ هرگز در کد یا گیت نمی‌روند. اگر توکن را خالی بگذارید، توکن قبلی (در صورت وجود) حفظ می‌شود. روبیکا: شناسه کانال GUID (c0…) لازم است. ایتا: توکن ایتایار + شناسه عددی کانال.</p>
+    <p class="muted">برای هر کانال توکن و آدرس را وارد کنید و «ذخیره» را بزنید — «تست اتصال» هم خودش اول توکن را ذخیره می‌کند، پس لازم نیست جدا «ذخیره» را بزنید. توکن‌ها فقط در همین پنل وارد می‌شوند و رمزنگاری‌شده در D1 ذخیره می‌شوند؛ هرگز در کد یا گیت نمی‌روند. اگر توکن را خالی بگذارید، توکن قبلی (در صورت وجود) حفظ می‌شود. روبیکا: شناسه کانال GUID (c0…) لازم است — با دکمهٔ «🔍 پیدا کردن شناسه کانال» خودش پیدا می‌شود (ربات باید مدیر کانال باشد و یک پست در کانال گذاشته باشید). ایتا: توکن ایتایار + شناسه عددی کانال.</p>
     <div id="channels"></div>
   </div>
 
@@ -245,7 +245,8 @@ function renderChannelForms() {
     <label>لینک‌یاب (اختیاری)</label><input id="ch-${p}-finder" value="${esc(finder)}" dir="ltr" style="text-align:left">
     <label>سربرگ مخصوص این کانال (اختیاری — بالای هر پست)</label><input id="ch-${p}-header" value="${esc((savedHeaders[p]||""))}">
     <label>امضا مخصوص این کانال (اختیاری — پایین هر پست، قبل از لینک کانال)</label><input id="ch-${p}-signature" value="${esc((savedSignatures[p]||""))}">
-    <div class="row" style="margin-top:10px"><button onclick="saveChannel('${p}')">💾 ذخیره ${CHANNEL_LABELS[p]}</button><button class="ghost" onclick="testChannel('${p}')">🔌 تست اتصال</button></div>
+    <div class="row" style="margin-top:10px"><button onclick="saveChannel('${p}')">💾 ذخیره ${CHANNEL_LABELS[p]}</button><button class="ghost" onclick="testChannel('${p}')">🔌 تست اتصال</button>${p === "rubika" ? `<button class="ghost" onclick="discoverRubika()">🔍 پیدا کردن شناسه کانال</button>` : ""}</div>
+    ${p === "rubika" ? `<div id="ch-rubika-candidates" style="margin-top:8px"></div>` : ""}
     <p class="muted" id="ch-${p}-msg"></p></div>`;
   }).join("");
 }
@@ -327,6 +328,83 @@ async function testChannel(platform) {
   }
   const m2 = document.getElementById(`ch-${platform}-msg`);
   if (m2) m2.textContent = r.ok ? `اتصال برقرار شد ✅${r.name ? " — @" + r.name : ""}` : ("❌ " + (r.error || "اتصال ناموفق بود"));
+}
+// Rubika channel-GUID auto-discovery (original panel parity): reads the
+// bot's getUpdates, keeps channel GUIDs (c…), saves the single match
+// automatically, or shows a pick list when the bot is in several channels.
+async function discoverRubika() {
+  const msg = document.getElementById("ch-rubika-msg");
+  const candEl = document.getElementById("ch-rubika-candidates");
+  if (candEl) candEl.innerHTML = "";
+  const tokenField = document.getElementById("ch-rubika-token");
+  const typedToken = tokenField ? tokenField.value.trim() : "";
+  // If a token is typed and the address field is filled, save the form
+  // first (same pattern as test-connection); with an empty address the
+  // save would fail ("آدرس کانال را وارد کنید"), so the typed token is
+  // sent to the endpoint as-is instead — that is exactly what this
+  // button is for.
+  const addressField = document.getElementById("ch-rubika-address");
+  if (typedToken && addressField && addressField.value.trim()) {
+    if (msg) msg.textContent = "در حال ذخیره توکن و پیدا کردن کانال…";
+    const saved = await doSaveChannel("rubika");
+    if (!saved.ok) {
+      const m = document.getElementById("ch-rubika-msg");
+      if (m) m.textContent = "❌ " + saved.error;
+      return;
+    }
+  } else if (!typedToken && !savedChannels["rubika"]?.token_hint) {
+    if (msg) msg.textContent = "اول توکن ربات روبیکا را وارد کنید، بعد این دکمه را بزنید.";
+    return;
+  }
+  const m0 = document.getElementById("ch-rubika-msg");
+  if (m0) m0.textContent = "در حال پیدا کردن کانال…";
+  let r;
+  try {
+    r = await api("/api/rubika-discover", { method: "POST", body: JSON.stringify({ token: typedToken || undefined }) });
+  } catch (e) {
+    const m = document.getElementById("ch-rubika-msg");
+    if (m) m.textContent = "خطا در اتصال به سرور — دوباره تلاش کنید.";
+    return;
+  }
+  // loadChannels() is NOT called here on success-with-candidates: it would
+  // re-render the forms and wipe the pick list. Only re-load when a GUID
+  // was actually saved (single match), then show the message again.
+  const m = document.getElementById("ch-rubika-msg");
+  if (!r.ok) { if (m) m.textContent = "❌ " + (r.message || "پیدا کردن کانال ناموفق بود"); return; }
+  if (r.chatId) {
+    await loadChannels();
+    const m2 = document.getElementById("ch-rubika-msg");
+    if (m2) m2.textContent = "✅ " + (r.message || "شناسهٔ کانال ذخیره شد.");
+    return;
+  }
+  if (m) m.textContent = r.message || "کانال را انتخاب کنید.";
+  if (candEl && Array.isArray(r.candidates) && r.candidates.length > 1) {
+    candEl.innerHTML = r.candidates.map(c =>
+      `<div class="row" style="margin-top:6px;align-items:center"><button onclick="pickRubikaCandidate('${esc(c.chatId)}')">انتخاب</button><span dir="ltr" style="text-align:left;word-break:break-all">${esc(c.chatId)}</span><span>${esc(c.title || "")}</span></div>`
+    ).join("");
+  }
+}
+async function pickRubikaCandidate(chatId) {
+  const candEl = document.getElementById("ch-rubika-candidates");
+  if (candEl) candEl.innerHTML = "";
+  const m = document.getElementById("ch-rubika-msg");
+  if (m) m.textContent = "در حال ذخیره شناسهٔ کانال…";
+  let r;
+  try {
+    r = await api("/api/rubika-discover", { method: "POST", body: JSON.stringify({ chatId }) });
+  } catch (e) {
+    const m2 = document.getElementById("ch-rubika-msg");
+    if (m2) m2.textContent = "خطا در اتصال به سرور — دوباره تلاش کنید.";
+    return;
+  }
+  if (!r.ok) {
+    const m2 = document.getElementById("ch-rubika-msg");
+    if (m2) m2.textContent = "❌ " + (r.message || r.error || "ذخیره ناموفق بود");
+    return;
+  }
+  await loadChannels();
+  const m2 = document.getElementById("ch-rubika-msg");
+  if (m2) m2.textContent = "✅ شناسهٔ کانال ذخیره شد — حالا «تست اتصال» را بزنید.";
 }
 async function saveSettings() {
   const msg = document.getElementById("settingsMsg");

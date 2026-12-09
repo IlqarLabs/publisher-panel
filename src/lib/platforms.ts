@@ -377,6 +377,93 @@ export async function sendToPlatform(platform: Platform, creds: { token: string;
 }
 
 /** Connection test: Telegram/Bale getMe, Rubika getMe (POST), EitaaYar getMe.
+/** Rubika low-level call (mirrors the original panel's rubikaCall):
+ *  POST botapi.rubika.ir/v3/{token}/{method}; success is HTTP 2xx AND
+ *  json.status === "OK"; the payload lives under json.data. Errors carry
+ *  Rubika's own status string (e.g. INVALID_INPUT) — surfaced verbatim. */
+async function rubikaCall(token: string, method: string, body: Record<string, unknown>, timeoutMs = 20_000): Promise<Record<string, unknown>> {
+  const { status, json } = await fetchJson(`https://botapi.rubika.ir/v3/${token}/${method}`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+  }, timeoutMs);
+  if (status < 200 || status >= 300 || json?.status !== "OK") {
+    const devMsg = typeof json?.dev_error_message === "string" ? json.dev_error_message : "";
+    if (devMsg) throw new Error(devMsg);
+    const rbStatus = typeof json?.status === "string" ? json.status : "";
+    throw new Error(rbStatus ? `روبیکا در مرحلهٔ ${method} خطا داد: ${rbStatus}` : `روبیکا در مرحلهٔ ${method} خطا داد (HTTP ${status})`);
+  }
+  const data = json?.data;
+  return data && typeof data === "object" ? (data as Record<string, unknown>) : {};
+}
+
+export interface RubikaCandidate { chatId: string; title: string }
+
+/** Discover Rubika channel GUIDs automatically (original panel action
+ *  fetchRubikaChannelId, ported verbatim): read the bot's pending updates
+ *  (getUpdates, limit 50) and keep every chat_id starting with "c"
+ *  (groups "g", private chats "b"). Each candidate is verified best-effort
+ *  with getChat — kept if chat_type is "Channel", or if getChat fails (the
+ *  "c" prefix already marks a channel). Returns the candidates with titles
+ *  when Rubika reports them; saving is the caller's job. */
+export async function discoverRubikaChannels(token: string): Promise<{ ok: boolean; message?: string; candidates: RubikaCandidate[] }> {
+  let updates: unknown[] = [];
+  try {
+    const data = await rubikaCall(token, "getUpdates", { limit: 50 });
+    if (Array.isArray(data.updates)) updates = data.updates;
+  } catch (e) {
+    return { ok: false, message: `دریافت رویدادهای ربات از روبیکا ناموفق بود: ${e instanceof Error ? e.message : String(e)}`, candidates: [] };
+  }
+  const seen = new Set<string>();
+  for (const u of updates) {
+    if (!u || typeof u !== "object") continue;
+    const rec = u as Record<string, unknown>;
+    if (typeof rec.chat_id === "string" && rec.chat_id) seen.add(rec.chat_id);
+    for (const key of ["new_message", "inline_message"] as const) {
+      const nested = rec[key];
+      if (nested && typeof nested === "object") {
+        const cid = (nested as Record<string, unknown>).chat_id;
+        if (typeof cid === "string" && cid) seen.add(cid);
+      }
+    }
+  }
+  const channelIds = [...seen].filter((id) => id.startsWith("c"));
+  const candidates: RubikaCandidate[] = [];
+  for (const chatId of channelIds) {
+    let title = "";
+    let isChannel = true;
+    try {
+      const data = await rubikaCall(token, "getChat", { chat_id: chatId });
+      const chat = data.chat && typeof data.chat === "object" ? (data.chat as Record<string, unknown>) : data;
+      if (typeof chat.title === "string") title = chat.title;
+      if (typeof chat.chat_type === "string") isChannel = chat.chat_type === "Channel";
+    } catch {
+      // getChat is best-effort: the "c" GUID prefix already marks a channel.
+    }
+    if (isChannel) candidates.push({ chatId, title });
+  }
+  if (candidates.length === 0) {
+    return {
+      ok: false,
+      message: "هنوز هیچ رویدادی از کانال به ربات نرسیده است. ربات را در کانال روبیکا مدیر کنید (با اجازهٔ ارسال پیام)، بعد با حساب خودتان یک پست تازه در کانال بگذارید و دوباره این دکمه را بزنید.",
+      candidates: [],
+    };
+  }
+  return { ok: true, candidates };
+}
+
+/** Save a Rubika channel GUID as the channel address (upsert: creates the
+ *  channel row with defaults if the owner never saved Rubika before). */
+export async function saveRubikaAddress(db: D1Database, userId: string, chatId: string): Promise<void> {
+  await db.prepare(`INSERT INTO channels (id, user_id, platform, name, address, created_at) VALUES (?,?, 'rubika', 'کتابخوانی معنوی', ?, ?)
+    ON CONFLICT(user_id, platform) DO UPDATE SET address=excluded.address`)
+    .bind(crypto.randomUUID(), userId, chatId, Date.now()).run();
+}
+
+/** The Rubika channel GUID (c0…) is stored as the channel `address`. */
+export function isRubikaGuid(s: string): boolean {
+  return s.startsWith("c") && s.length > 10;
+}
+
+/**
  * Rubika getMe is a real method (rubika.ir/botapi/methods: POST, no params,
  * output field `bot`) — its response is {data:{bot:{username,...}}}, so the
  * name lives under data.bot, not data.username. */
