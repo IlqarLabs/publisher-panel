@@ -503,33 +503,43 @@ function setFileInfo(t) { document.getElementById("fileInfo").textContent = t; }
 function loadScript(src) {
   return new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => rej(new Error("دانلود ابزار تبدیل از " + (src.split("/")[2] || "سرور پنل") + " نشد")); document.head.appendChild(s); });
 }
-// ffmpeg.wasm 0.12 single-thread core — works without cross-origin
+// ffmpeg.wasm 0.11 single-thread core — works without cross-origin
 // isolation (no SharedArrayBuffer needed). Loaded on demand only when a
 // big video/audio file is actually selected.
-// CDN HISTORY: jsdelivr alone failed on the user's phone (2026-12-08),
-// then unpkg too (2026-12-09, with AND without VPN — «دانلود ابزار تبدیل
-// از unpkg.com نشد»). The loader (ffmpeg.min.js) and the wasm core are
-// therefore tried from SEPARATE mirror lists, each URL verified live with
-// curl -I on 2026-12-09 before being listed here:
-//   loader mirrors (ffmpeg 0.12.10 UMD): jsdelivr, fastly.jsdelivr.net
-//     (jsDelivr's Fastly mirror), cdnjs (0.12.10), unpkg.
-//   core mirrors (@ffmpeg/core 0.12.6 UMD): jsdelivr, fastly, unpkg,
-//     ga.jspm.io. NOTE: cdnjs hosts ffmpeg-core 0.12.10 but NOT its
-//     ffmpeg-core.wasm (404 on every path tried), so it cannot be a core
-//     mirror; jspm 404s the loader JS but serves core.js + core.wasm.
+// ROOT CAUSE (2026-12-10, the 58.5 MB video): the panel loaded
+// @ffmpeg/ffmpeg@0.12.10, but the code below calls the 0.11 API
+// (window.FFmpeg.createFFmpeg / fetchFile / ff.FS / ff.run). The 0.12
+// bundle defines window.FFmpegWASM with a class API instead, so
+// window.FFmpeg stayed undefined and every conversion died with
+// «Cannot read properties of undefined (reading 'createFFmpeg')» —
+// even when a mirror loaded fine. The CDN errors before that were real
+// too (jsdelivr + unpkg unreachable from the user's phone, with and
+// without VPN), but fixing the mirrors only exposed this version bug.
+// FIX: pin everything to 0.11.0 AND vendor the loader + core with the
+// panel itself (public/vendor/), so conversion needs NO CDN at all:
+//   vendor/ffmpeg.min.js (22 KB, 0.11.0 UMD, global window.FFmpeg),
+//   vendor/ffmpeg-core.js + vendor/ffmpeg-core.wasm (24.4 MB, 0.11.0).
+// CDN mirrors remain as fallback if the local files ever fail, each URL
+// verified live with curl on 2026-12-10 (jsdelivr core needed a GET —
+// HEAD returned 000 once; ga.jspm.io serves core.js but 404s the .wasm,
+// so it is NOT a core mirror; cdnjs core has no .wasm either).
+// After each loader script we VERIFY window.FFmpeg.createFFmpeg really
+// exists — a script that "loads" (onload) without defining the global
+// (e.g. a filtered block page served with HTTP 200) must not pass.
 // If every mirror fails, AUDIO files fall back to convertAudioFallback
 // (Web Audio + vendored lamejs, no CDN at all) instead of failing.
 const FFMPEG_JS_URLS = [
-  "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.min.js",
-  "https://fastly.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.min.js",
-  "https://cdnjs.cloudflare.com/ajax/libs/ffmpeg/0.12.10/umd/ffmpeg.min.js",
-  "https://unpkg.com/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.min.js",
+  "vendor/ffmpeg.min.js",
+  "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.11.0/dist/ffmpeg.min.js",
+  "https://fastly.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.11.0/dist/ffmpeg.min.js",
+  "https://cdnjs.cloudflare.com/ajax/libs/ffmpeg/0.11.0/ffmpeg.min.js",
+  "https://unpkg.com/@ffmpeg/ffmpeg@0.11.0/dist/ffmpeg.min.js",
 ];
 const FFMPEG_CORE_URLS = [
-  "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js",
-  "https://fastly.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js",
-  "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js",
-  "https://ga.jspm.io/npm:@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js",
+  "vendor/ffmpeg-core.js",
+  "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.11.0/dist/ffmpeg-core.js",
+  "https://fastly.jsdelivr.net/npm/@ffmpeg/core@0.11.0/dist/ffmpeg-core.js",
+  "https://unpkg.com/@ffmpeg/core@0.11.0/dist/ffmpeg-core.js",
 ];
 let ffmpegPromise = null;
 async function loadFfmpeg() {
@@ -540,7 +550,14 @@ async function loadFfmpeg() {
     if (!window.FFmpeg) {
       let jsOk = false;
       for (const js of FFMPEG_JS_URLS) {
-        try { await loadScript(js); jsOk = true; break; }
+        try {
+          await loadScript(js);
+          // onload is not proof: a filtered/block page served with HTTP
+          // 200 also fires onload without defining the global (this is
+          // how the 0.12 bundle produced the createFFmpeg error).
+          if (window.FFmpeg && typeof window.FFmpeg.createFFmpeg === "function") { jsOk = true; break; }
+          lastErr = new Error("ابزار تبدیل از " + (js.split("/")[2] || "سرور پنل") + " ناقص رسید (FFmpeg تعریف نشد)");
+        }
         catch (e) { lastErr = e; }
       }
       if (!jsOk) throw lastErr || new Error("بارگذاری ابزار تبدیل (ffmpeg.js) از هیچ آینه‌ای نشد");
