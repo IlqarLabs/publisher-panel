@@ -501,33 +501,61 @@ function targetMb() { const el = document.getElementById("compressTarget"); retu
 function mb(n) { return (n / 1048576).toFixed(1); }
 function setFileInfo(t) { document.getElementById("fileInfo").textContent = t; }
 function loadScript(src) {
-  return new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => rej(new Error("دانلود ابزار تبدیل از " + src.split("/")[2] + " نشد")); document.head.appendChild(s); });
+  return new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; s.onload = res; s.onerror = () => rej(new Error("دانلود ابزار تبدیل از " + (src.split("/")[2] || "سرور پنل") + " نشد")); document.head.appendChild(s); });
 }
 // ffmpeg.wasm 0.12 single-thread core — works without cross-origin
 // isolation (no SharedArrayBuffer needed). Loaded on demand only when a
-// big video/audio file is actually selected. BUG FIX (2026-12-08): the
-// jsdelivr CDN alone failed on the user's phone (the ~30 MB download
-// never completed), so conversion silently produced nothing and the
-// publish went out Telegram-only. Now unpkg is tried as a second CDN
-// before giving up, and the real error is reported to the user.
-const FFMPEG_CDNS = [
-  { js: "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.min.js", core: "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js" },
-  { js: "https://unpkg.com/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.min.js", core: "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js" },
+// big video/audio file is actually selected.
+// CDN HISTORY: jsdelivr alone failed on the user's phone (2026-12-08),
+// then unpkg too (2026-12-09, with AND without VPN — «دانلود ابزار تبدیل
+// از unpkg.com نشد»). The loader (ffmpeg.min.js) and the wasm core are
+// therefore tried from SEPARATE mirror lists, each URL verified live with
+// curl -I on 2026-12-09 before being listed here:
+//   loader mirrors (ffmpeg 0.12.10 UMD): jsdelivr, fastly.jsdelivr.net
+//     (jsDelivr's Fastly mirror), cdnjs (0.12.10), unpkg.
+//   core mirrors (@ffmpeg/core 0.12.6 UMD): jsdelivr, fastly, unpkg,
+//     ga.jspm.io. NOTE: cdnjs hosts ffmpeg-core 0.12.10 but NOT its
+//     ffmpeg-core.wasm (404 on every path tried), so it cannot be a core
+//     mirror; jspm 404s the loader JS but serves core.js + core.wasm.
+// If every mirror fails, AUDIO files fall back to convertAudioFallback
+// (Web Audio + vendored lamejs, no CDN at all) instead of failing.
+const FFMPEG_JS_URLS = [
+  "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.min.js",
+  "https://fastly.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.min.js",
+  "https://cdnjs.cloudflare.com/ajax/libs/ffmpeg/0.12.10/umd/ffmpeg.min.js",
+  "https://unpkg.com/@ffmpeg/ffmpeg@0.12.10/dist/umd/ffmpeg.min.js",
+];
+const FFMPEG_CORE_URLS = [
+  "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js",
+  "https://fastly.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js",
+  "https://unpkg.com/@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js",
+  "https://ga.jspm.io/npm:@ffmpeg/core@0.12.6/dist/umd/ffmpeg-core.js",
 ];
 let ffmpegPromise = null;
 async function loadFfmpeg() {
   if (ffmpegPromise) return ffmpegPromise;
   ffmpegPromise = (async () => {
     let lastErr = null;
-    for (const cdn of FFMPEG_CDNS) {
+    // 1) Load the ffmpeg.js loader from any mirror.
+    if (!window.FFmpeg) {
+      let jsOk = false;
+      for (const js of FFMPEG_JS_URLS) {
+        try { await loadScript(js); jsOk = true; break; }
+        catch (e) { lastErr = e; }
+      }
+      if (!jsOk) throw lastErr || new Error("بارگذاری ابزار تبدیل (ffmpeg.js) از هیچ آینه‌ای نشد");
+    }
+    // 2) Load the ~30 MB wasm core from any mirror (the core .js fetches
+    // ffmpeg-core.wasm from the same directory, so each entry must serve
+    // both files — verified above).
+    for (const core of FFMPEG_CORE_URLS) {
       try {
-        if (!window.FFmpeg) await loadScript(cdn.js);
-        const ff = window.FFmpeg.createFFmpeg({ log: false, corePath: cdn.core });
+        const ff = window.FFmpeg.createFFmpeg({ log: false, corePath: core });
         await ff.load();
         return ff;
       } catch (e) { lastErr = e; }
     }
-    throw lastErr || new Error("بارگذاری ابزار تبدیل نشد");
+    throw lastErr || new Error("بارگذاری هستهٔ تبدیل (ffmpeg-core) از هیچ آینه‌ای نشد");
   })();
   ffmpegPromise.catch(() => { ffmpegPromise = null; });
   return ffmpegPromise;
@@ -553,6 +581,217 @@ async function convertWithFfmpeg(file, kind) {
   const mime = kind === "video" ? "video/mp4" : "audio/mpeg";
   const name = kind === "video" ? file.name.replace(/\.[^.]+$/, ".mp4") : file.name.replace(/\.[^.]+$/i, ".mp3");
   return new File([data], name, { type: mime });
+}
+// --- Audio-only fallback: NO ffmpeg.wasm, NO CDN (2026-12-09) ---
+// ffmpeg.wasm failed to download from every CDN on the user's phone
+// (jsdelivr + unpkg, with and without VPN), so large MP3s could not be
+// converted at all. This fallback decodes with the browser's native
+// Web Audio API and re-encodes to MP3 with lamejs, vendored locally at
+// vendor/lame.min.js (lamejs 1.2.1, LGPL-3.0) — nothing is downloaded
+// from a CDN, so it works even when all mirrors are blocked.
+// MP3s are decoded in ~4 MB chunks aligned to MP3 frame boundaries, so
+// a 55 MB file never holds ~600 MB of decoded PCM in memory at once
+// (whole-file decodeAudioData would OOM a phone). Other audio formats
+// (m4a/wav/ogg) are decoded whole — if that fails, the real error is
+// reported. Bitrate is 128k, lowered only when needed so the output
+// fits the compression target (a 60-minute session at 128k would still
+// be ~55 MB, over the 50 MB server cap). Title/artist are copied from
+// the source file's ID3v2 tag when present, else the file name is used.
+let lamePromise = null;
+async function loadLamejs() {
+  if (lamePromise) return lamePromise;
+  lamePromise = (async () => {
+    if (!window.lamejs) await loadScript("vendor/lame.min.js");
+    if (!window.lamejs || !window.lamejs.Mp3Encoder) throw new Error("ابزار کدگذاری صوتی (lamejs) بارگذاری نشد");
+    return window.lamejs;
+  })();
+  lamePromise.catch(() => { lamePromise = null; });
+  return lamePromise;
+}
+let sharedAudioCtx = null;
+function getAudioContext() {
+  if (!sharedAudioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) throw new Error("مرورگر از Web Audio پشتیبانی نمی‌کند");
+    sharedAudioCtx = new AC();
+  }
+  if (sharedAudioCtx.state === "suspended") sharedAudioCtx.resume().catch(() => {});
+  return sharedAudioCtx;
+}
+async function audioDurationSec(file) {
+  return new Promise((res) => {
+    const url = URL.createObjectURL(file);
+    const a = new Audio();
+    a.preload = "metadata";
+    const done = (v) => { URL.revokeObjectURL(url); res(v); };
+    a.onloadedmetadata = () => done(isFinite(a.duration) && a.duration > 0 ? a.duration : 0);
+    a.onerror = () => done(0);
+    a.src = url;
+    setTimeout(() => done(0), 8000); // never hang the conversion
+  });
+}
+// Bitrate (kbps) so the output fits the target size; 128k ceiling,
+// 32k floor. 0 duration (unknown) -> 128k.
+function audioBitrateFor(durationSec) {
+  if (!durationSec || durationSec <= 0) return 128;
+  const targetBytes = targetMb() * 1048576;
+  return Math.max(32, Math.min(128, Math.floor(targetBytes * 8 / durationSec / 1000)));
+}
+function floatTo16(floatArr) {
+  const out = new Int16Array(floatArr.length);
+  for (let i = 0; i < floatArr.length; i++) {
+    const s = Math.max(-1, Math.min(1, floatArr[i]));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+  }
+  return out;
+}
+function encodeAudioBuffer(encoder, audioBuf, parts) {
+  const ch = audioBuf.numberOfChannels;
+  const left = audioBuf.getChannelData(0);
+  const right = ch > 1 ? audioBuf.getChannelData(1) : null;
+  const FRAME = 1152;
+  for (let off = 0; off < audioBuf.length; off += FRAME) {
+    const n = Math.min(FRAME, audioBuf.length - off);
+    const l = floatTo16(left.subarray(off, off + n));
+    let out;
+    if (right) out = encoder.encodeBuffer(l, floatTo16(right.subarray(off, off + n)));
+    else out = encoder.encodeBuffer(l);
+    if (out && out.length) parts.push(new Uint8Array(out));
+  }
+}
+// Find the next MP3 frame header at or after `from` (11 sync bits +
+// sane layer/bitrate/sample-rate fields). Returns -1 if none found.
+function findMp3FrameSync(u8, from) {
+  for (let i = from; i + 1 < u8.length; i++) {
+    if (u8[i] !== 0xFF || (u8[i + 1] & 0xE0) !== 0xE0) continue;
+    if (((u8[i + 1] >> 1) & 0x03) === 0) continue; // reserved layer
+    if (i + 2 >= u8.length) return i;
+    const br = (u8[i + 2] >> 4) & 0x0F, sr = (u8[i + 2] >> 2) & 0x03;
+    if (br === 0 || br === 15 || sr === 3) continue;
+    return i;
+  }
+  return -1;
+}
+function utf16BytesToStr(bytes) {
+  // UTF-16 with BOM (0xFFFE / 0xFEFF), else UTF-8, else Latin-1.
+  if (bytes.length >= 2 && bytes[0] === 0xFF && bytes[1] === 0xFE) {
+    return new TextDecoder("utf-16le").decode(bytes.slice(2)).replace(/\0/g, "");
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xFE && bytes[1] === 0xFF) {
+    return new TextDecoder("utf-16be").decode(bytes.slice(2)).replace(/\0/g, "");
+  }
+  try { return new TextDecoder("utf-8").decode(bytes).replace(/\0/g, ""); } catch (e) { return ""; }
+}
+function readId3TextFrame(data, off, size, enc) {
+  if (size < 1) return "";
+  const body = data.slice(off + 1, off + size);
+  if (enc === 0) return new TextDecoder("iso-8859-1").decode(body).replace(/\0/g, "");
+  if (enc === 1) return utf16BytesToStr(body);
+  if (enc === 2) return new TextDecoder("utf-16be").decode(body).replace(/\0/g, "");
+  return new TextDecoder("utf-8").decode(body).replace(/\0/g, "");
+}
+// Read TIT2 (title) / TPE1 (artist) from an ID3v2 tag at the file start.
+// Returns {} when there is no tag or it cannot be parsed.
+async function readId3Tags(file) {
+  const head = new Uint8Array(await file.slice(0, 131072).arrayBuffer());
+  if (head.length < 10 || head[0] !== 0x49 || head[1] !== 0x44 || head[2] !== 0x33) return {};
+  const ver = head[3];
+  const tagSize = ((head[6] & 0x7F) << 21) | ((head[7] & 0x7F) << 14) | ((head[8] & 0x7F) << 7) | (head[9] & 0x7F);
+  const out = {};
+  let p = 10;
+  const end = Math.min(head.length, 10 + tagSize);
+  while (p + 10 <= end) {
+    const id = String.fromCharCode(head[p], head[p + 1], head[p + 2], head[p + 3]);
+    if (id === "\0\0\0\0") break;
+    let size;
+    if (ver >= 4) size = ((head[p + 4] & 0x7F) << 21) | ((head[p + 5] & 0x7F) << 14) | ((head[p + 6] & 0x7F) << 7) | (head[p + 7] & 0x7F);
+    else size = (head[p + 4] << 24) | (head[p + 5] << 16) | (head[p + 6] << 8) | head[p + 7];
+    if (size <= 0 || p + 10 + size > head.length) break;
+    if (id === "TIT2" || id === "TPE1") {
+      const txt = readId3TextFrame(head, p + 10, size, head[p + 10]).trim();
+      if (txt) out[id === "TIT2" ? "title" : "artist"] = txt;
+    }
+    p += 10 + size;
+  }
+  return out;
+}
+function id3v23TextFrame(id, text) {
+  const bytes = [0xFF, 0xFE]; // UTF-16LE with BOM
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    bytes.push(c & 0xFF, (c >> 8) & 0xFF);
+  }
+  bytes.push(0, 0);
+  const size = 1 + bytes.length;
+  const head = [id.charCodeAt(0), id.charCodeAt(1), id.charCodeAt(2), id.charCodeAt(3),
+    (size >> 24) & 0xFF, (size >> 16) & 0xFF, (size >> 8) & 0xFF, size & 0xFF, 0, 0];
+  return new Uint8Array([...head, 0x01, ...bytes]);
+}
+function buildId3v23Tag({ title, artist }) {
+  const frames = [];
+  if (title) frames.push(id3v23TextFrame("TIT2", title));
+  if (artist) frames.push(id3v23TextFrame("TPE1", artist));
+  if (!frames.length) return new Uint8Array(0);
+  let total = 0;
+  for (const f of frames) total += f.length;
+  const head = new Uint8Array([0x49, 0x44, 0x33, 3, 0, 0,
+    (total >> 21) & 0x7F, (total >> 14) & 0x7F, (total >> 7) & 0x7F, total & 0x7F]);
+  const out = new Uint8Array(10 + total);
+  out.set(head, 0);
+  let p = 10;
+  for (const f of frames) { out.set(f, p); p += f.length; }
+  return out;
+}
+async function convertAudioFallback(file) {
+  const lame = await loadLamejs(); // throws with the step that failed
+  const duration = await audioDurationSec(file);
+  const kbps = audioBitrateFor(duration);
+  const tags = await readId3Tags(file).catch(() => ({}));
+  const title = tags.title || file.name.replace(/\.[^.]+$/, "");
+  const artist = tags.artist || "";
+  const ctx = getAudioContext();
+  const buf = await file.arrayBuffer();
+  const u8 = new Uint8Array(buf);
+  const isMp3 = /\.mp3$/i.test(file.name) || file.type === "audio/mpeg";
+  const parts = [];
+  let encoder = null;
+  if (isMp3) {
+    const CHUNK = 4 * 1024 * 1024;
+    const totalChunks = Math.ceil(u8.length / CHUNK);
+    let start = 0, chunkIdx = 0;
+    while (start < u8.length) {
+      let end = Math.min(u8.length, start + CHUNK);
+      if (end < u8.length) {
+        const aligned = findMp3FrameSync(u8, end);
+        if (aligned > start) end = aligned;
+      }
+      chunkIdx++;
+      setFileInfo(`🔄 تبدیل صوتی (بدون ffmpeg) ${file.name}… رمزگشایی بخش ${chunkIdx} از ${totalChunks} — ${kbps}kbps`);
+      let audioBuf;
+      try {
+        const slice = u8.slice(start, end);
+        audioBuf = await ctx.decodeAudioData(slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength));
+      } catch (e) { throw new Error(`رمزگشایی صوت (بخش ${chunkIdx} از ${totalChunks}) ناموفق بود: ${e && e.message ? e.message : e}`); }
+      if (audioBuf.sampleRate > 48000) throw new Error(`نرخ نمونه‌برداری صوت (${audioBuf.sampleRate}Hz) پشتیبانی نمی‌شود`);
+      if (!encoder) encoder = new lame.Mp3Encoder(audioBuf.numberOfChannels, audioBuf.sampleRate, kbps);
+      encodeAudioBuffer(encoder, audioBuf, parts);
+      start = end;
+    }
+  } else {
+    setFileInfo(`🔄 تبدیل صوتی (بدون ffmpeg) ${file.name}… رمزگشایی — ${kbps}kbps`);
+    let audioBuf;
+    try { audioBuf = await ctx.decodeAudioData(buf); }
+    catch (e) { throw new Error(`رمزگشایی صوت ناموفق بود: ${e && e.message ? e.message : e}`); }
+    if (audioBuf.sampleRate > 48000) throw new Error(`نرخ نمونه‌برداری صوت (${audioBuf.sampleRate}Hz) پشتیبانی نمی‌شود`);
+    encoder = new lame.Mp3Encoder(audioBuf.numberOfChannels, audioBuf.sampleRate, kbps);
+    encodeAudioBuffer(encoder, audioBuf, parts);
+  }
+  if (!encoder) throw new Error("هیچ صوتی برای کدگذاری پیدا نشد");
+  const tail = encoder.flush();
+  if (tail && tail.length) parts.push(new Uint8Array(tail));
+  const id3 = buildId3v23Tag({ title, artist });
+  const name = file.name.replace(/\.[^.]+$/i, ".mp3");
+  return new File([id3, ...parts], name, { type: "audio/mpeg" });
 }
 // REMOVED (2026-12-08): the old MediaRecorder fallback produced WebM on
 // Android Chrome — and WebM is poison for the Iranian platforms: Rubika's
@@ -595,6 +834,21 @@ async function convertOneFile(f, idx) {
   if (kind === "document") return null;
   let out = null;
   if (kind === "photo") out = await convertPhoto(f);
+  else if (kind === "audio") {
+    // ffmpeg first (best metadata handling); if it fails — e.g. every
+    // CDN is blocked — fall back to Web Audio + vendored lamejs.
+    // If both fail, report BOTH real errors with the step that failed.
+    try { out = await convertWithFfmpeg(f, kind); }
+    catch (ffErr) {
+      const ffMsg = ffErr && ffErr.message ? ffErr.message : String(ffErr);
+      setFileInfo(`⚠️ تبدیل با ffmpeg نشد (${ffMsg}) — تلاش با روش جایگزین صوتی…`);
+      try { out = await convertAudioFallback(f); }
+      catch (fbErr) {
+        const fbMsg = fbErr && fbErr.message ? fbErr.message : String(fbErr);
+        throw new Error(`تبدیل صوتی «${f.name}» با هر دو روش نشد — ffmpeg: ${ffMsg}؛ روش جایگزین: ${fbMsg}`);
+      }
+    }
+  }
   else out = await convertWithFfmpeg(f, kind); // no WebM fallback
   if (out && out.size < f.size) return out;
   if (out) throw new Error(`تبدیل «${f.name}» حجم را کم نکرد (${mb(out.size)} مگ)`);
