@@ -518,7 +518,16 @@ function loadScript(src) {
 // FIX: pin everything to 0.11.0 AND vendor the loader + core with the
 // panel itself (public/vendor/), so conversion needs NO CDN at all:
 //   vendor/ffmpeg.min.js (22 KB, 0.11.0 UMD, global window.FFmpeg),
-//   vendor/ffmpeg-core.js + vendor/ffmpeg-core.wasm (24.4 MB, 0.11.0).
+//   vendor/ffmpeg-core.js + vendor/ffmpeg-core.wasm (24.4 MB).
+// CORE MUST BE THE SINGLE-THREAD BUILD (@ffmpeg/core-st, NOT
+// @ffmpeg/core): the plain 0.11.0 core is compiled WITH pthreads and
+// throws «SharedArrayBuffer is not defined» on the panel, because
+// workers.dev serves no COOP/COEP headers so Chrome has no
+// SharedArrayBuffer. The -st core has ZERO SharedArrayBuffer/pthread
+// references (verified by grep) and needs no cross-origin isolation.
+// The -st package has no ffmpeg-core.worker.js (404) — harmless, the
+// single-thread build never spawns a worker; the loader still fetches
+// that URL and gets a blob it never uses.
 // CDN mirrors remain as fallback if the local files ever fail, each URL
 // verified live with curl on 2026-12-10 (jsdelivr core needed a GET —
 // HEAD returned 000 once; ga.jspm.io serves core.js but 404s the .wasm,
@@ -537,9 +546,9 @@ const FFMPEG_JS_URLS = [
 ];
 const FFMPEG_CORE_URLS = [
   "vendor/ffmpeg-core.js",
-  "https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.11.0/dist/ffmpeg-core.js",
-  "https://fastly.jsdelivr.net/npm/@ffmpeg/core@0.11.0/dist/ffmpeg-core.js",
-  "https://unpkg.com/@ffmpeg/core@0.11.0/dist/ffmpeg-core.js",
+  "https://cdn.jsdelivr.net/npm/@ffmpeg/core-st@0.11.0/dist/ffmpeg-core.js",
+  "https://fastly.jsdelivr.net/npm/@ffmpeg/core-st@0.11.0/dist/ffmpeg-core.js",
+  "https://unpkg.com/@ffmpeg/core-st@0.11.0/dist/ffmpeg-core.js",
 ];
 let ffmpegPromise = null;
 async function loadFfmpeg() {
