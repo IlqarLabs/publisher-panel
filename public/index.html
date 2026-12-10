@@ -537,15 +537,20 @@ function loadScript(src) {
 // (e.g. a filtered block page served with HTTP 200) must not pass.
 // If every mirror fails, AUDIO files fall back to convertAudioFallback
 // (Web Audio + vendored lamejs, no CDN at all) instead of failing.
+// The local vendor URLs carry a ?v= tag: the same paths changed
+// content between deploys (loader 0.12 -> 0.11, core MT -> ST) and a
+// cached copy made the user retry the old broken build. Bump the tag
+// whenever a vendored file's content changes. index.html itself is
+// served no-cache by the worker (src/index.ts).
 const FFMPEG_JS_URLS = [
-  "vendor/ffmpeg.min.js",
+  "vendor/ffmpeg.min.js?v=011",
   "https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.11.0/dist/ffmpeg.min.js",
   "https://fastly.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.11.0/dist/ffmpeg.min.js",
   "https://cdnjs.cloudflare.com/ajax/libs/ffmpeg/0.11.0/ffmpeg.min.js",
   "https://unpkg.com/@ffmpeg/ffmpeg@0.11.0/dist/ffmpeg.min.js",
 ];
 const FFMPEG_CORE_URLS = [
-  "vendor/ffmpeg-core.js",
+  "vendor/ffmpeg-core.js?v=011st",
   "https://cdn.jsdelivr.net/npm/@ffmpeg/core-st@0.11.0/dist/ffmpeg-core.js",
   "https://fastly.jsdelivr.net/npm/@ffmpeg/core-st@0.11.0/dist/ffmpeg-core.js",
   "https://unpkg.com/@ffmpeg/core-st@0.11.0/dist/ffmpeg-core.js",

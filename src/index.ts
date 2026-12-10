@@ -305,6 +305,14 @@ export default {
     const path = url.pathname;
 
     // --- Static frontend (Workers Static Assets: public/index.html) ---
+    // NOTE: run_worker_first = false, so the platform serves a matching
+    // asset directly and this handler only runs as a fallback (asset
+    // missing, e.g. right after a deploy). The platform serves
+    // index.html with `Cache-Control: public, max-age=0,
+    // must-revalidate`, so a reload always revalidates — but a page
+    // ALREADY OPEN in the browser keeps running its old JS; the user
+    // must reload/close-reopen the tab to get a new build. The vendor
+    // URLs in index.html carry ?v= tags for the same reason.
     if (path === "/" || path === "/index.html") {
       if (env.ASSETS) {
         const asset = await env.ASSETS.fetch(new Request(`${url.origin}/index.html`, req)).catch(() => null);
