@@ -20,6 +20,13 @@
 //    before any download, so the link under the Telegram post appears fast
 //    even when a file download is slow. (Cron is 1 min on Workers — see
 //    wrangler.toml — so worst-case link delay is ~1 min, not 15 s.)
+//  - Source filter (2026-12-10): only channel_posts whose chat.id
+//    equals the configured Telegram channel's numeric id are forwarded.
+//    One bot can be admin in many channels, and without this check posts
+//    from OTHER channels leaked to Bale/Rubika/Eitaa. The id is resolved
+//    with getChat on the stored address and cached in settings
+//    (smart_source_chat_id); if it cannot be verified, nothing is
+//    forwarded that run. Skipped posts are counted in the poll note.
 //  - Missing media: Telegram Bot API cannot download > 20 MB. If a download
 //    fails, the file is NOT silently dropped: the post is recorded with
 //    missing_files [{name,size,reason}], its Bale/Rubika/Eitaa deliveries
@@ -34,6 +41,7 @@ export interface TelegramUpdate {
   update_id: number;
   channel_post?: {
     message_id: number; text?: string; caption?: string;
+    chat?: { id: number; title?: string; username?: string; type?: string };
     photo?: { file_id: string; file_size?: number }[];
     audio?: { file_id: string; file_name?: string; file_size?: number; title?: string; performer?: string; duration?: number };
     video?: { file_id: string; file_name?: string; file_size?: number; duration?: number };

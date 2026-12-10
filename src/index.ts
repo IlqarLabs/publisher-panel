@@ -811,6 +811,35 @@ export default {
       try {
         const token = await getToken(env, userId, "telegram");
         if (!token) continue;
+        // --- Source-channel filter (BUG FIX 2026-12-10): the poll used to
+        // forward EVERY channel_post the bot saw. One bot can be admin in
+        // many channels, so posts from OTHER channels leaked to
+        // Bale/Rubika/Eitaa (user report: a post went to another channel).
+        // Resolve the configured Telegram channel's numeric chat id
+        // (getChat on the stored address, re-checked each poll so an
+        // address change is picked up) and cache it in settings
+        // (smart_source_chat_id); only channel_posts from that chat are
+        // forwarded. If the source cannot be verified, forward NOTHING
+        // this run — never forward blindly.
+        const tgCh = (await getChannels(env, userId)).find((c: any) => c.platform === "telegram");
+        const cachedSrc = settings.smart_source_chat_id ? Number(settings.smart_source_chat_id) : NaN;
+        let sourceChatId: number | null = Number.isFinite(cachedSrc) ? cachedSrc : null;
+        if (tgCh?.address) {
+          try {
+            const g = await fetch(`https://api.telegram.org/bot${token}/getChat?chat_id=${encodeURIComponent(String(tgCh.address))}`);
+            const gj: any = await g.json().catch(() => null);
+            if (gj?.result?.id) {
+              sourceChatId = gj.result.id;
+              if (String(sourceChatId) !== String(settings.smart_source_chat_id ?? "")) {
+                await env.DB.prepare("INSERT INTO settings (user_id, key, value) VALUES (?,?,?) ON CONFLICT(user_id, key) DO UPDATE SET value=excluded.value").bind(userId, "smart_source_chat_id", String(sourceChatId)).run();
+              }
+            }
+          } catch { /* keep the cached id, if any */ }
+        }
+        if (!sourceChatId) {
+          await env.DB.prepare("UPDATE smart_state SET last_note=?, poll_lock_until=0 WHERE user_id = ?").bind("کانال مبدا تلگرام مشخص نشد — انتشار هوشمند تا تعیین آن متوقف شد. آدرس کانال تلگرام را در تنظیمات بررسی کنید.", userId).run();
+          continue;
+        }
         const forwarded: number[] = JSON.parse(state.forwarded_ids ?? "[]");
         const res = await fetch(`https://api.telegram.org/bot${token}/getUpdates?offset=${state.telegram_offset + 1}&timeout=30`, { signal: AbortSignal.timeout(35_000) });
         const data: any = await res.json().catch(() => null);
@@ -823,6 +852,7 @@ export default {
         const updates: TelegramUpdate[] = data?.result ?? [];
         let maxOffset = state.telegram_offset;
         let count = 0;
+        let skippedOther = 0; // channel_posts from channels other than the source
         const pollStart = Date.now();
         // --- Pending queue: albums split across polls are buffered here
         // (smart_state.pending_queue) until complete; singles after an
@@ -983,6 +1013,10 @@ export default {
           maxOffset = Math.max(maxOffset, upd.update_id);
           const post = upd.channel_post;
           if (!post || forwardedSet.has(post.message_id)) continue;
+          // Source filter: ignore posts from any other channel the bot is
+          // admin of (a missing chat id also fails closed — never forward
+          // a post whose origin cannot be verified).
+          if (post.chat?.id !== sourceChatId) { skippedOther++; continue; }
           const norm = normalizeChannelPost(post, upd.update_id);
           if (isOwnCopy(norm)) { forwarded.push(post.message_id); forwardedSet.add(post.message_id); continue; }
           if (norm.groupId) {
@@ -1023,8 +1057,11 @@ export default {
             remaining.push(entry);
           }
         }
+        let note = count ? `${count} پست تازه فوروارد شد`
+          : (remaining.length ? "آلبوم در حال کامل شدن است — در بررسی بعد فوروارد می‌شود." : "پست تازه‌ای در کانال تلگرام نیست.");
+        if (skippedOther) note += ` — ${skippedOther} پست از کانال‌های دیگر نادیده گرفته شد.`;
         await env.DB.prepare("UPDATE smart_state SET telegram_offset=?, forwarded_ids=?, pending_queue=?, last_run_at=?, last_note=?, poll_lock_until=0 WHERE user_id = ?")
-          .bind(maxOffset, JSON.stringify(forwarded.slice(-500)), JSON.stringify(remaining), Date.now(), count ? `${count} پست تازه فوروارد شد` : (remaining.length ? "آلبوم در حال کامل شدن است — در بررسی بعد فوروارد می‌شود." : "پست تازه‌ای در کانال تلگرام نیست."), userId).run();
+          .bind(maxOffset, JSON.stringify(forwarded.slice(-500)), JSON.stringify(remaining), Date.now(), note, userId).run();
       } catch (e) {
         await env.DB.prepare("UPDATE smart_state SET last_note=?, poll_lock_until=0 WHERE user_id = ?").bind("خطا در بررسی: " + String(e), userId).run();
       }
