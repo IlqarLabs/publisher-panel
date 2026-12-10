@@ -496,8 +496,16 @@ async function retryPost(postId, platform) {
 // silently broken file. Albums: up to 10 files, each converted on its own.
 let selectedFiles = [];
 let convertedFiles = []; // same index as selectedFiles, or null per file
+let telegramFiles = []; // Telegram variant (<=49 MB, same resolution) per file, or null
 let converting = false;
 function targetMb() { const el = document.getElementById("compressTarget"); return Number(el ? el.value : 19) || 19; }
+// Two-conversion (2026-12-10): files over the 50 MB Bot API / panel cap
+// cannot go to Telegram as-is at all, so a second, light conversion is
+// made for Telegram (same resolution, bitrate budget for <=49 MB) while
+// the Iranian platforms get the small variant (targetMb, default 19 MB).
+// The bitrate math aims at 48 MB so the result stays under the 49 cap.
+const TG_TARGET_MB = 49;
+const TG_AIM_MB = 48;
 function mb(n) { return (n / 1048576).toFixed(1); }
 function setFileInfo(t) { document.getElementById("fileInfo").textContent = t; }
 function loadScript(src) {
@@ -591,24 +599,73 @@ async function loadFfmpeg() {
   ffmpegPromise.catch(() => { ffmpegPromise = null; });
   return ffmpegPromise;
 }
-async function convertWithFfmpeg(file, kind) {
+async function convertWithFfmpeg(file, kind, mode) {
   const ff = await loadFfmpeg();
   try { ff.setProgress(({ ratio }) => { if (isFinite(ratio)) setFileInfo(`🔄 در حال تبدیل ${file.name}… ${Math.round(ratio * 100)}٪`); }); } catch (e) {}
   const ext = (file.name.split(".").pop() || "").toLowerCase();
   const inName = "in." + (ext || (kind === "video" ? "mp4" : "mp3"));
   const outName = kind === "video" ? "out.mp4" : "out.mp3";
   ff.FS("writeFile", inName, await window.FFmpeg.fetchFile(file));
-  const args = kind === "video"
-    ? ["-i", inName, "-vf", "scale=854:-2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", outName]
-    : ["-i", inName, "-map", "0:a", "-map_metadata", "0", "-c:a", "libmp3lame", "-b:a", "128k", "-id3v2_version", "3", "-write_id3v2", "1", outName];
-  try { await ff.run(...args); }
-  catch (e) {
-    // Attached cover streams can break MP3 output — retry audio-only.
-    if (kind !== "audio") throw e;
-    await ff.run("-i", inName, "-map", "0:a", "-c:a", "libmp3lame", "-b:a", "128k", "-id3v2_version", "3", outName);
+  // Encode attempts. "ir" (default) = the existing single attempt.
+  // "tg" = Telegram variant: same resolution, bitrate budget for <=49 MB.
+  // A second, lighter attempt runs only if the first still exceeds 49 MB.
+  let attempts;
+  if (mode === "tg" && kind === "video") {
+    const dur = await videoDurationSec(file);
+    if (dur > 0) {
+      // Minimum usable quality (150k video + 96k audio) over this
+      // duration already exceeds 49 MB — fail fast instead of burning
+      // minutes of phone CPU on an encode that cannot fit.
+      if ((150000 + 96000) * dur / 8 > TG_TARGET_MB * 1048576) {
+        try { ff.FS("unlink", inName); } catch (e) {}
+        throw new Error(`«${file.name}» برای نسخهٔ تلگرام (۴۹ مگ) خیلی طولانی است — باید کوتاه‌تر شود یا به دو بخش تقسیم شود`);
+      }
+      const v1 = Math.max(150, Math.floor((TG_AIM_MB * 1048576 * 8 / dur - 96000) / 1000));
+      const v2 = Math.max(120, Math.floor(v1 * 0.8));
+      const mk = (v) => ["-i", inName, "-c:v", "libx264", "-preset", "veryfast", "-b:v", v + "k", "-maxrate", Math.round(v * 1.5) + "k", "-bufsize", (v * 2) + "k", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", outName];
+      attempts = [mk(v1), mk(v2)];
+    } else {
+      attempts = [
+        ["-i", inName, "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", outName],
+        ["-i", inName, "-vf", "scale=1280:-2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", outName],
+      ];
+    }
+  } else if (mode === "tg") { // audio
+    const dur = await audioDurationSec(file);
+    const ab = tgAudioBitrateFor(dur);
+    const ab2 = Math.max(32, Math.floor(ab * 0.8));
+    const mk = (b) => ["-i", inName, "-map", "0:a", "-map_metadata", "0", "-c:a", "libmp3lame", "-b:a", b + "k", "-id3v2_version", "3", "-write_id3v2", "1", outName];
+    attempts = [mk(ab), mk(ab2)];
+  } else {
+    attempts = [kind === "video"
+      ? ["-i", inName, "-vf", "scale=854:-2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "26", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", outName]
+      : ["-i", inName, "-map", "0:a", "-map_metadata", "0", "-c:a", "libmp3lame", "-b:a", "128k", "-id3v2_version", "3", "-write_id3v2", "1", outName]];
   }
-  const data = ff.FS("readFile", outName);
+  let data = null;
+  let lastRunErr = null;
+  for (let a = 0; a < attempts.length; a++) {
+    try { await ff.run(...attempts[a]); }
+    catch (e) {
+      // Attached cover streams can break MP3 output — retry audio-only
+      // (same encode, without the metadata map).
+      if (kind === "audio") {
+        const coverArgs = [];
+        for (let i = 0; i < attempts[a].length; i++) { if (attempts[a][i] === "-map_metadata") { i++; continue; } coverArgs.push(attempts[a][i]); }
+        try { await ff.run(...coverArgs); }
+        catch (e2) { lastRunErr = e2; continue; }
+      } else { lastRunErr = e; break; }
+    }
+    data = ff.FS("readFile", outName);
+    if (mode !== "tg" || data.length <= TG_TARGET_MB * 1048576) break;
+    // Telegram variant still over 49 MB — drop it and try the lighter attempt.
+    data = null;
+    try { ff.FS("unlink", outName); } catch (e) {}
+  }
   try { ff.FS("unlink", inName); ff.FS("unlink", outName); } catch (e) {}
+  if (!data) {
+    if (lastRunErr) throw lastRunErr;
+    throw new Error(`تبدیل «${file.name}» به نسخهٔ تلگرام (۴۹ مگ) نشد — خروجی هنوز بالای ۴۹ مگ است`);
+  }
   const mime = kind === "video" ? "video/mp4" : "audio/mpeg";
   const name = kind === "video" ? file.name.replace(/\.[^.]+$/, ".mp4") : file.name.replace(/\.[^.]+$/i, ".mp3");
   return new File([data], name, { type: mime });
@@ -661,12 +718,31 @@ async function audioDurationSec(file) {
     setTimeout(() => done(0), 8000); // never hang the conversion
   });
 }
+async function videoDurationSec(file) {
+  return new Promise((res) => {
+    const url = URL.createObjectURL(file);
+    const v = document.createElement("video");
+    v.preload = "metadata";
+    const done = (val) => { URL.revokeObjectURL(url); res(val); };
+    v.onloadedmetadata = () => done(isFinite(v.duration) && v.duration > 0 ? v.duration : 0);
+    v.onerror = () => done(0);
+    v.src = url;
+    setTimeout(() => done(0), 8000); // never hang the conversion
+  });
+}
 // Bitrate (kbps) so the output fits the target size; 128k ceiling,
 // 32k floor. 0 duration (unknown) -> 128k.
-function audioBitrateFor(durationSec) {
-  if (!durationSec || durationSec <= 0) return 128;
-  const targetBytes = targetMb() * 1048576;
-  return Math.max(32, Math.min(128, Math.floor(targetBytes * 8 / durationSec / 1000)));
+function audioBitrateFor(durationSec, targetMB, capKbps) {
+  const t = targetMB || targetMb();
+  const cap = capKbps || 128;
+  if (!durationSec || durationSec <= 0) return cap;
+  const targetBytes = t * 1048576;
+  return Math.max(32, Math.min(cap, Math.floor(targetBytes * 8 / durationSec / 1000)));
+}
+// Telegram-variant audio bitrate: aim at 48 MB (so the result stays
+// under the 49 MB cap), up to 320 kbps for speech/music.
+function tgAudioBitrateFor(durationSec) {
+  return audioBitrateFor(durationSec, TG_AIM_MB, 320);
 }
 function floatTo16(floatArr) {
   const out = new Int16Array(floatArr.length);
@@ -773,10 +849,10 @@ function buildId3v23Tag({ title, artist }) {
   for (const f of frames) { out.set(f, p); p += f.length; }
   return out;
 }
-async function convertAudioFallback(file) {
+async function convertAudioFallback(file, aimMB, capKbps) {
   const lame = await loadLamejs(); // throws with the step that failed
   const duration = await audioDurationSec(file);
-  const kbps = audioBitrateFor(duration);
+  const kbps = audioBitrateFor(duration, aimMB, capKbps);
   const tags = await readId3Tags(file).catch(() => ({}));
   const title = tags.title || file.name.replace(/\.[^.]+$/, "");
   const artist = tags.artist || "";
@@ -885,41 +961,89 @@ async function convertOneFile(f, idx) {
   if (out) throw new Error(`تبدیل «${f.name}» حجم را کم نکرد (${mb(out.size)} مگ)`);
   throw new Error(`تبدیل «${f.name}» انجام نشد`);
 }
+// Telegram variant (two-conversion, 2026-12-10): only when the original
+// cannot go to Telegram as-is (over the 50 MB cap). Light conversion —
+// same resolution, bitrate budget for <=49 MB. Photos/documents never
+// need it (photos are small, documents are never converted).
+async function convertTelegramVariant(f) {
+  if (f.size <= 50 * 1048576) return null;
+  const kind = fileKindOf(f);
+  if (kind !== "video" && kind !== "audio") return null;
+  let out = null;
+  if (kind === "audio") {
+    try { out = await convertWithFfmpeg(f, kind, "tg"); }
+    catch (ffErr) {
+      const ffMsg = ffErr && ffErr.message ? ffErr.message : String(ffErr);
+      setFileInfo(`⚠️ تبدیل تلگرام با ffmpeg نشد (${ffMsg}) — تلاش با روش جایگزین صوتی…`);
+      try { out = await convertAudioFallback(f, TG_AIM_MB, 320); }
+      catch (fbErr) {
+        const fbMsg = fbErr && fbErr.message ? fbErr.message : String(fbErr);
+        throw new Error(`نسخه تلگرام «${f.name}» با هر دو روش نشد — ffmpeg: ${ffMsg}؛ روش جایگزین: ${fbMsg}`);
+      }
+    }
+  }
+  else out = await convertWithFfmpeg(f, kind, "tg"); // no WebM fallback
+  if (out && out.size <= TG_TARGET_MB * 1048576) return out;
+  if (out) throw new Error(`نسخه تلگرام «${f.name}» هنوز ${mb(out.size)} مگ است (سقف ۴۹ مگ)`);
+  throw new Error(`نسخه تلگرام «${f.name}» ساخته نشد`);
+}
 async function runConversion() {
   const retryBtn = document.getElementById("retryConvertBtn");
   if (retryBtn) retryBtn.style.display = "none";
   convertedFiles = selectedFiles.map(() => null);
+  telegramFiles = selectedFiles.map(() => null);
   if (!selectedFiles.length) { setFileInfo(""); return; }
   const t = targetMb();
   const lines = selectedFiles.map((f, i) => `📎 ${f.name} — ${mb(f.size)} مگ`);
   const big = selectedFiles.filter((f) => f.size > t * 1048576 && fileKindOf(f) !== "document");
-  if (!big.length) { setFileInfo(lines.join(" | ") + " (همراه با انتشار فرستاده می‌شود، ذخیره نمی‌شود)"); return; }
+  const huge = selectedFiles.filter((f) => f.size > 50 * 1048576 && (fileKindOf(f) === "video" || fileKindOf(f) === "audio"));
+  if (!big.length && !huge.length) { setFileInfo(lines.join(" | ") + " (همراه با انتشار فرستاده می‌شود، ذخیره نمی‌شود)"); return; }
   converting = true;
   const failed = [];
   for (let i = 0; i < selectedFiles.length; i++) {
     const f = selectedFiles[i];
-    if (f.size <= t * 1048576 || fileKindOf(f) === "document") continue;
-    setFileInfo(`🔄 در حال تبدیل ${f.name} (${mb(f.size)} مگ) به نسخه کم‌حجم زیر ${t} مگ… (${i + 1} از ${selectedFiles.length})`);
-    try {
-      const out = await convertOneFile(f, i);
-      if (out) convertedFiles[i] = out;
-    } catch (err) {
-      failed.push(err && err.message ? err.message : "خطای نامشخص");
+    const kind = fileKindOf(f);
+    if (kind === "document") continue;
+    if (f.size > t * 1048576) {
+      setFileInfo(`🔄 در حال تبدیل ${f.name} (${mb(f.size)} مگ) به نسخه کم‌حجم زیر ${t} مگ… (${i + 1} از ${selectedFiles.length})`);
+      try {
+        const out = await convertOneFile(f, i);
+        if (out) convertedFiles[i] = out;
+      } catch (err) {
+        failed.push(err && err.message ? err.message : "خطای نامشخص");
+      }
+    }
+    // Second conversion: Telegram variant for files over the 50 MB cap.
+    if (f.size > 50 * 1048576 && (kind === "video" || kind === "audio")) {
+      setFileInfo(`🔄 در حال ساخت نسخه تلگرام ${f.name} (${mb(f.size)} مگ) — تا ۴۹ مگ… (${i + 1} از ${selectedFiles.length})`);
+      try {
+        const tg = await convertTelegramVariant(f);
+        if (tg) telegramFiles[i] = tg;
+      } catch (err) {
+        failed.push(err && err.message ? err.message : "خطای نامشخص");
+      }
     }
   }
   converting = false;
-  const summary = selectedFiles.map((f, i) => convertedFiles[i] ? `✅ ${f.name}: ${mb(f.size)} ← ${mb(convertedFiles[i].size)} مگ (${convertedFiles[i].type || "MP4"})` : `📎 ${f.name}: ${mb(f.size)} مگ`).join(" | ");
+  const summary = selectedFiles.map((f, i) => {
+    const parts = [`📎 ${f.name}: ${mb(f.size)} مگ`];
+    if (telegramFiles[i]) parts.push(`تلگرام ${mb(telegramFiles[i].size)} مگ`);
+    if (convertedFiles[i]) parts.push(`ایرانی ${mb(convertedFiles[i].size)} مگ`);
+    return parts.join(" ← ");
+  }).join(" | ");
   if (failed.length) {
     setFileInfo(summary + ` — ❌ تبدیل نشد: ${failed.join("؛ ")} — «تلاش دوباره تبدیل» را بزنید.`);
     if (retryBtn) retryBtn.style.display = "";
   } else {
-    setFileInfo(summary + " — نسخه اصلی به تلگرام می‌رود، نسخه کم‌حجم به بله/روبیکا/ایتا.");
+    const hasTg = telegramFiles.some(Boolean);
+    setFileInfo(summary + (hasTg ? " — نسخه تلگرام (تا ۴۹ مگ) به تلگرام می‌رود، نسخه کم‌حجم به بله/روبیکا/ایتا." : " — نسخه اصلی به تلگرام می‌رود، نسخه کم‌حجم به بله/روبیکا/ایتا."));
   }
 }
 async function retryConvert() { if (selectedFiles.length && !converting) await runConversion(); }
 document.getElementById("file").addEventListener("change", async (e) => {
   selectedFiles = Array.from(e.target.files || []).slice(0, 10);
   convertedFiles = [];
+  telegramFiles = [];
   await runConversion();
 });
 function platformTextsOf() {
@@ -931,7 +1055,7 @@ function platformTextsOf() {
   return out;
 }
 function clearComposer() {
-  selectedFiles = []; convertedFiles = [];
+  selectedFiles = []; convertedFiles = []; telegramFiles = [];
   document.getElementById("file").value = "";
   document.getElementById("text").value = "";
   for (const [p] of PLATFORMS) document.getElementById("cap-" + p).value = "";
@@ -1009,7 +1133,10 @@ async function publish() {
       const fd = new FormData();
       fd.append("text", text);
       fd.append("platform_texts", JSON.stringify(pts));
-      selectedFiles.forEach((f, i) => fd.append("file_" + i, f));
+      // Telegram-only fallback: send the Telegram variant (<=49 MB) when
+      // one exists, else the original (a >50 MB original fails server-side
+      // with a clear error — nothing more can be sent to Telegram then).
+      selectedFiles.forEach((f, i) => fd.append("file_" + i, telegramFiles[i] || f));
       fd.append("only", "telegram");
       const j = await postPublishForm(fd, "/api/publish");
       setMsg("منتشر شد ✅ (فقط تلگرام) — " + deliverySummary(j.deliveries) + " — بله/روبیکا/ایتا این فایل را نگرفتند چون تبدیل نشد.");
@@ -1017,12 +1144,14 @@ async function publish() {
       return;
     }
     if (selectedFiles.length > 1) {
-      // Album: one request, originals + converted variants per file.
+      // Album: one request, originals (or Telegram variants for files over
+      // 50 MB — the server sends file_i to Telegram and file_ir_i to the
+      // Iranian platforms, so this needs no server change) + variants.
       setMsg("📤 در حال انتشار آلبوم…");
       const fd = new FormData();
       fd.append("text", text);
       fd.append("platform_texts", JSON.stringify(pts));
-      selectedFiles.forEach((f, i) => fd.append("file_" + i, f));
+      selectedFiles.forEach((f, i) => fd.append("file_" + i, telegramFiles[i] || f));
       convertedFiles.forEach((c, i) => { if (c) fd.append("file_ir_" + i, c); });
       const j = await xhrPostPublishForm(fd, "/api/publish", (p) => setMsg(`📤 در حال آپلود آلبوم… ${p}٪`));
       setMsg("منتشر شد ✅ — " + deliverySummary(j.deliveries));
@@ -1031,40 +1160,49 @@ async function publish() {
     }
     const selectedFile = selectedFiles[0] || null;
     const convertedFile = convertedFiles[0] || null;
+    const telegramFile = telegramFiles[0] || null;
     if (convertedFile && selectedFile) {
       // Avoid duplicating Telegram when re-publishing after a failed
       // phase 2: if an identical panel post was just created and its
       // Telegram copy is already sent, resume from phase 2 only.
+      // The stored file name is the uploaded file's name — the Telegram
+      // variant's name when one was sent, else the original's.
+      const tgName = telegramFile ? telegramFile.name : null;
       if (!pendingPostId) {
         try {
           const h = await api("/api/posts");
-          const recent = (h.posts || []).find(p => p.text === text && p.file_name === selectedFile.name && (Date.now() - p.created_at) < 10 * 60 * 1000
+          const recent = (h.posts || []).find(p => p.text === text && (p.file_name === selectedFile.name || (tgName && p.file_name === tgName)) && (Date.now() - p.created_at) < 10 * 60 * 1000
             && (p.deliveries || []).some(d => d.platform === "telegram" && d.status === "sent"));
           if (recent) { pendingPostId = recent.id; setMsg("تلگرام ✅ (قبلاً فرستاده شده) — در حال ارسال نسخه کم‌حجم به بله/روبیکا/ایتا…"); }
         } catch (e) {}
       }
       const originalTooBig = selectedFile.size > 50 * 1048576;
-      if (!pendingPostId && !originalTooBig) {
-        setMsg("📤 در حال آپلود نسخه اصلی به تلگرام…");
+      // Phase 1 sends the Telegram variant when one exists (original over
+      // 50 MB), else the original itself. No Telegram variant and an
+      // oversize original -> the small variant goes to all four (old path).
+      const telegramSend = telegramFile || (!originalTooBig ? selectedFile : null);
+      const tgLabel = telegramFile ? "نسخه تلگرام (تا ۴۹ مگ)" : "نسخه اصلی";
+      if (!pendingPostId && telegramSend) {
+        setMsg(`📤 در حال آپلود ${tgLabel} به تلگرام…`);
         const fd1 = new FormData();
         fd1.append("text", text);
         fd1.append("platform_texts", JSON.stringify(pts));
-        fd1.append("file", selectedFile);
-        fd1.append("kind", fileKindOf(selectedFile));
+        fd1.append("file", telegramSend);
+        fd1.append("kind", fileKindOf(telegramSend));
         fd1.append("only", "telegram");
         try {
-          const j1 = await xhrPostPublishForm(fd1, "/api/publish", (p) => setMsg(`📤 در حال آپلود نسخه اصلی به تلگرام… ${p}٪`));
+          const j1 = await xhrPostPublishForm(fd1, "/api/publish", (p) => setMsg(`📤 در حال آپلود ${tgLabel} به تلگرام… ${p}٪`));
           pendingPostId = j1.post_id;
           setMsg("تلگرام ✅ — در حال ارسال نسخه کم‌حجم به بله/روبیکا/ایتا…");
         } catch (e1) {
           let resumed = false;
           try {
             const h = await api("/api/posts");
-            const recent = (h.posts || []).find(p => p.text === text && p.file_name === selectedFile.name && (Date.now() - p.created_at) < 5 * 60 * 1000);
+            const recent = (h.posts || []).find(p => p.text === text && (p.file_name === selectedFile.name || (tgName && p.file_name === tgName)) && (Date.now() - p.created_at) < 5 * 60 * 1000);
             if (recent) { pendingPostId = recent.id; resumed = true; }
           } catch (e) {}
           if (!resumed) {
-            setMsg("⚠️ نسخه اصلی به تلگرام نرسید (" + e1.message + ") — نسخه کم‌حجم به هر ۴ کانال فرستاده می‌شود…");
+            setMsg(`⚠️ ${tgLabel} به تلگرام نرسید (` + e1.message + ") — نسخه کم‌حجم به هر ۴ کانال فرستاده می‌شود…");
             const fdf = new FormData();
             fdf.append("text", text);
             fdf.append("platform_texts", JSON.stringify(pts));
@@ -1078,7 +1216,7 @@ async function publish() {
           setMsg("تلگرام ✅ — در حال ارسال نسخه کم‌حجم به بله/روبیکا/ایتا…");
         }
       } else if (originalTooBig && !pendingPostId) {
-        setMsg(`⚠️ فایل اصلی ${mb(selectedFile.size)} مگ است و بیشتر از سقف ۵۰ مگ است — نسخه کم‌حجم به هر ۴ کانال فرستاده می‌شود…`);
+        setMsg(`⚠️ فایل اصلی ${mb(selectedFile.size)} مگ است و نسخه تلگرام (۴۹ مگ) ساخته نشد — نسخه کم‌حجم به هر ۴ کانال فرستاده می‌شود…`);
         const fdf = new FormData();
         fdf.append("text", text);
         fdf.append("platform_texts", JSON.stringify(pts));
